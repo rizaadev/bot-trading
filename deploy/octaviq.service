@@ -1,0 +1,20 @@
+[Unit]
+Description=Octaviq v7.1 Production Crypto Quant Trading Terminal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=octaviq
+WorkingDirectory=/opt/octaviq
+EnvironmentFile=/opt/octaviq/.env
+ExecStart=/opt/octaviq/.venv/bin/python -m bot.main
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

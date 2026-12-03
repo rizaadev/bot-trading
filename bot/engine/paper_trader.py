@@ -1,0 +1,1811 @@
+"""Async real-time trading orchestrator (Octaviq v7.1: Ensemble, Derivatives, Drift, Alerts, Testnet)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import numpy as np
+
+from bot.ai.gemini_validator import GeminiTradeValidator
+from bot.broker.execution import ExecutionBroker
+from bot.config import BotConfig
+from bot.data.derivatives import DerivativesDataService
+from bot.data.market_data import TIMEFRAME_MS, MarketDataService
+from bot.data.news_feed import NewsFeedService
+from bot.data.user_ws_stream import ExchangeUserDataStream, UserExecutionEvent
+from bot.data.ws_stream import ExchangeWebSocketStream
+from bot.database import Database, utc_now_iso, utc_today_str
+from bot.engine.scanner import DynamicPairScanner
+from bot.features.indicators import merge_btc_context_causal
+from bot.ml.drift_monitor import ModelDriftMonitor
+from bot.ml.model import SignalModelManager
+from bot.notifications.notifier import NotificationService
+from bot.notifications.telegram_bot import TelegramCommandBot
+from bot.ops.production import backup_sqlite_database, list_backups
+from bot.risk.risk_manager import RiskManager, RiskParams
+
+logger = logging.getLogger(__name__)
+
+
+class PaperTradingEngine:
+    """Runs live-price trading cycles across PAPER_LOCAL or verified EXCHANGE_TESTNET."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        db: Database,
+        market_data: MarketDataService,
+        news_feed: NewsFeedService,
+        model_manager: SignalModelManager,
+        gemini_validator: GeminiTradeValidator,
+        risk_manager: RiskManager,
+        on_update: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        derivatives_service: DerivativesDataService | None = None,
+        drift_monitor: ModelDriftMonitor | None = None,
+        notifier: NotificationService | None = None,
+        broker: ExecutionBroker | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.market_data = market_data
+        self.news_feed = news_feed
+        self.model_manager = model_manager
+        self.gemini_validator = gemini_validator
+        self.risk_manager = risk_manager
+        self._on_update = on_update
+
+        self.derivatives_service = derivatives_service or DerivativesDataService(
+            db=db, offline_mode=market_data.offline_mode
+        )
+        self.drift_monitor = drift_monitor or ModelDriftMonitor(
+            db=db,
+            retrain_interval_days=config.retrain_interval_days,
+            drift_accuracy_drop_pct=config.drift_accuracy_drop_pct,
+            min_evaluated_predictions=config.drift_min_evaluated_predictions,
+        )
+        self.notifier = notifier or NotificationService(
+            telegram_bot_token=config.effective_telegram_token(),
+            telegram_chat_id=config.effective_telegram_chat_id(),
+            discord_webhook_url=config.effective_discord_webhook(),
+            notify_on_trade=config.notify_on_trade,
+            notify_on_veto=config.notify_on_veto,
+            notify_on_risk_alert=config.notify_on_risk_alert,
+            notify_daily_summary=config.notify_daily_summary,
+        )
+        self.broker = broker or ExecutionBroker(
+            mode=config.execution_mode,
+            testnet_exchange=config.testnet_exchange,
+            api_key=config.effective_testnet_key(),
+            api_secret=config.effective_testnet_secret(),
+            fee_rate=config.fee_rate,
+            live_trading_armed=config.live_trading_armed,
+            live_exchange=config.live_exchange,
+            live_api_key=config.effective_live_key(),
+            live_api_secret=config.effective_live_secret(),
+            live_max_order_usd=config.live_max_order_usd,
+            live_max_total_exposure_usd=config.live_max_total_exposure_usd,
+            order_type=config.order_type,
+            enable_exchange_native_sl_tp=config.enable_exchange_native_sl_tp,
+            max_spread_pct=config.max_spread_pct,
+            market_type=config.market_type,
+            futures_leverage=config.futures_leverage,
+        )
+
+        self.ws_stream = ExchangeWebSocketStream(
+            exchange_id=config.exchange_id,
+            symbols=config.watchlist_symbols,
+            on_tick=self._on_ws_price_tick,
+        )
+        active_ex = config.live_exchange if config.execution_mode == "EXCHANGE_LIVE" else config.testnet_exchange
+        active_key = (
+            config.effective_live_key()
+            if config.execution_mode == "EXCHANGE_LIVE"
+            else config.effective_testnet_key()
+        )
+        active_sec = (
+            config.effective_live_secret()
+            if config.execution_mode == "EXCHANGE_LIVE"
+            else config.effective_testnet_secret()
+        )
+        self.user_ws_stream = ExchangeUserDataStream(
+            execution_mode=config.execution_mode,
+            exchange_id=active_ex,
+            market_type=config.market_type,
+            api_key=active_key,
+            api_secret=active_sec,
+            enabled=config.enable_user_data_ws,
+            on_event=self._on_user_ws_event,
+        )
+        self.scanner = DynamicPairScanner(
+            market_data=self.market_data,
+            min_volume_usd=config.scanner_min_volume_usd,
+            top_n=config.scanner_top_n,
+        )
+        self.last_scanner_result: dict[str, Any] | None = None
+        self._last_auto_scan_ts: float = 0.0
+        self.telegram_bot = TelegramCommandBot(
+            bot_token=config.effective_telegram_token(),
+            allowed_chat_id=config.effective_telegram_chat_id(),
+            enabled=config.enable_telegram_commands,
+            engine=self,
+        )
+
+        self._cycle_lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self.started_at: float = time.time()
+        self.last_heartbeat_at: float = time.time()
+        self.latest_scans: dict[str, dict[str, Any]] = {}
+        self.latest_derivatives: dict[str, dict[str, Any]] = {}
+        self.last_prices: dict[str, float] = {}
+        self.last_price_timestamps: dict[str, float] = {}
+        self.stale_data_symbols: list[str] = []
+        self.last_reconciliation: dict[str, Any] | None = None
+        self.last_backup: dict[str, Any] | None = None
+        self.last_cycle_at: str | None = None
+        self.last_error: str | None = None
+
+    def sync_components_from_config(self) -> None:
+        """Apply updated BotConfig parameters to all sub-components."""
+        self.market_data.exchange_id = self.config.exchange_id.lower().strip()
+        self.model_manager.horizon_bars = self.config.horizon_bars
+        self.model_manager.target_return_pct = self.config.target_return_pct
+        self.model_manager.buy_prob_threshold = self.config.buy_prob_threshold
+        self.model_manager.sell_prob_threshold = self.config.sell_prob_threshold
+        self.model_manager.enable_ensemble_xgb = self.config.enable_ensemble_xgb
+        self.model_manager.lgbm_weight = self.config.lgbm_weight
+        self.model_manager.enable_regime_switching = self.config.enable_regime_switching
+        self.model_manager.labeling_mode = self.config.labeling_mode
+        self.model_manager.enable_alpha_features = self.config.enable_alpha_features
+        self.model_manager.enable_prob_calibration = self.config.enable_prob_calibration
+        self.model_manager.tp_atr_mult = self.config.atr_tp_mult
+        self.model_manager.sl_atr_mult = self.config.atr_sl_mult
+        self.drift_monitor.retrain_interval_days = self.config.retrain_interval_days
+        self.drift_monitor.drift_accuracy_drop_pct = self.config.drift_accuracy_drop_pct
+        self.gemini_validator.reconfigure(
+            api_key=self.config.effective_gemini_key(),
+            model_name=self.config.gemini_model,
+            enable_google_search=self.config.enable_google_search,
+            cooldown_sec=self.config.validation_cooldown_sec,
+        )
+        self.notifier.reconfigure(
+            telegram_bot_token=self.config.effective_telegram_token(),
+            telegram_chat_id=self.config.effective_telegram_chat_id(),
+            discord_webhook_url=self.config.effective_discord_webhook(),
+            notify_on_trade=self.config.notify_on_trade,
+            notify_on_veto=self.config.notify_on_veto,
+            notify_on_risk_alert=self.config.notify_on_risk_alert,
+            notify_daily_summary=self.config.notify_daily_summary,
+        )
+        self.broker.reconfigure(
+            mode=self.config.execution_mode,
+            testnet_exchange=self.config.testnet_exchange,
+            api_key=self.config.effective_testnet_key(),
+            api_secret=self.config.effective_testnet_secret(),
+            fee_rate=self.config.fee_rate,
+            live_trading_armed=self.config.live_trading_armed,
+            live_exchange=self.config.live_exchange,
+            live_api_key=self.config.effective_live_key(),
+            live_api_secret=self.config.effective_live_secret(),
+            live_max_order_usd=self.config.live_max_order_usd,
+            live_max_total_exposure_usd=self.config.live_max_total_exposure_usd,
+            order_type=self.config.order_type,
+            enable_exchange_native_sl_tp=self.config.enable_exchange_native_sl_tp,
+            max_spread_pct=self.config.max_spread_pct,
+            market_type=self.config.market_type,
+            futures_leverage=self.config.futures_leverage,
+        )
+        self.ws_stream.reconfigure(
+            exchange_id=self.config.exchange_id,
+            symbols=self.config.watchlist_symbols,
+        )
+        self.scanner.min_volume_usd = float(self.config.scanner_min_volume_usd)
+        self.scanner.top_n = max(1, int(self.config.scanner_top_n))
+        active_ex = (
+            self.config.live_exchange
+            if self.config.execution_mode == "EXCHANGE_LIVE"
+            else self.config.testnet_exchange
+        )
+        active_key = (
+            self.config.effective_live_key()
+            if self.config.execution_mode == "EXCHANGE_LIVE"
+            else self.config.effective_testnet_key()
+        )
+        active_sec = (
+            self.config.effective_live_secret()
+            if self.config.execution_mode == "EXCHANGE_LIVE"
+            else self.config.effective_testnet_secret()
+        )
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(
+                self.user_ws_stream.reconfigure(
+                    execution_mode=self.config.execution_mode,
+                    exchange_id=active_ex,
+                    market_type=self.config.market_type,
+                    api_key=active_key,
+                    api_secret=active_sec,
+                    enabled=self.config.enable_user_data_ws,
+                )
+            )
+            loop.create_task(
+                self.telegram_bot.reconfigure(
+                    bot_token=self.config.effective_telegram_token(),
+                    allowed_chat_id=self.config.effective_telegram_chat_id(),
+                    enabled=self.config.enable_telegram_commands and not self.market_data.offline_mode,
+                )
+            )
+        except RuntimeError:
+            pass
+
+        self.risk_manager.params = RiskParams(
+            risk_per_trade_pct=self.config.risk_per_trade_pct,
+            max_position_pct=self.config.max_position_pct,
+            max_open_positions=self.config.max_open_positions,
+            atr_sl_mult=self.config.atr_sl_mult,
+            atr_tp_mult=self.config.atr_tp_mult,
+            enable_partial_tp=self.config.enable_partial_tp,
+            partial_tp_ratio=self.config.partial_tp_ratio,
+            atr_tp1_mult=self.config.atr_tp1_mult,
+            move_sl_to_breakeven_on_tp1=self.config.move_sl_to_breakeven_on_tp1,
+            trailing_stop_enabled=self.config.trailing_stop_enabled,
+            trailing_stop_atr_mult=self.config.trailing_stop_atr_mult,
+            max_daily_loss_pct=self.config.max_daily_loss_pct,
+            max_total_drawdown_pct=self.config.max_total_drawdown_pct,
+            fee_rate=self.config.fee_rate,
+            slippage_rate=self.config.slippage_rate,
+            market_type=self.config.market_type,
+            enable_short_selling=self.config.enable_short_selling,
+            leverage=self.config.futures_leverage,
+            enable_correlation_guard=self.config.enable_correlation_guard,
+            max_pair_correlation=self.config.max_pair_correlation,
+            max_portfolio_heat_pct=self.config.max_portfolio_heat_pct,
+        )
+
+    async def start(self) -> dict[str, Any]:
+        """Enable automated trading loop."""
+        self.db.update_account_state(bot_running=True)
+        if self._task is None or self._task.done():
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._background_loop(), name="paper-trading-loop")
+        summary = await asyncio.to_thread(self.get_portfolio_summary, False)
+        await self._broadcast("status", summary)
+        return summary
+
+    async def pause(self) -> dict[str, Any]:
+        """Pause automated polling loop while preserving positions and history."""
+        self.db.update_account_state(bot_running=False)
+        self._stop_event.set()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        summary = await asyncio.to_thread(self.get_portfolio_summary, False)
+        await self._broadcast("status", summary)
+        return summary
+
+    async def start_services(self) -> None:
+        """Start real-time exchange WS streams and perform startup exchange reconciliation."""
+        if not self.market_data.offline_mode:
+            if self.config.enable_ws_market_stream:
+                await self.ws_stream.start()
+            if self.config.enable_user_data_ws:
+                await self.user_ws_stream.start()
+            if self.config.enable_telegram_commands and self.config.has_telegram:
+                await self.telegram_bot.start()
+            if self.broker.mode != "PAPER_LOCAL":
+                await asyncio.to_thread(self.reconcile_exchange_sync)
+        state = self.db.get_account_state()
+        if state["bot_running"] and not self.market_data.offline_mode:
+            await self.start()
+
+    async def shutdown(self) -> None:
+        self._stop_event.set()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        await self.ws_stream.stop()
+        await self.user_ws_stream.stop()
+        await self.telegram_bot.stop()
+
+    async def _on_user_ws_event(self, event: UserExecutionEvent) -> None:
+        """React immediately to Private Exchange User Data WS fills and balance events."""
+        await self._broadcast(
+            "user_execution",
+            {
+                "event_type": event.event_type,
+                "exchange": event.exchange,
+                "symbol": event.symbol,
+                "side": event.side,
+                "status": event.status,
+                "avg_price": event.avg_price,
+                "filled_qty": event.filled_qty,
+                "usdt_free": event.usdt_free,
+            },
+        )
+        if event.event_type == "ORDER_UPDATE" and event.status == "FILLED" and event.symbol:
+            async with self._cycle_lock:
+                fresh_pos = self.db.get_position(event.symbol)
+                if fresh_pos is None:
+                    return
+                pos_side_hint = str(fresh_pos.get("side", "LONG")).upper()
+                is_closing_fill = (pos_side_hint == "LONG" and event.side == "SELL") or (
+                    pos_side_hint == "SHORT" and event.side == "BUY"
+                )
+                if is_closing_fill and event.avg_price > 0 and event.filled_qty >= float(fresh_pos["qty"]) * 0.98:
+                    reason = (
+                        "STOP_LOSS_EXCHANGE_WS"
+                        if "STOP" in str(event.order_type or "").upper()
+                        else "EXCHANGE_USER_WS_FILL"
+                    )
+                    trade_info = await asyncio.to_thread(
+                        self._close_position_sync,
+                        fresh_pos,
+                        float(event.avg_price),
+                        reason,
+                        None,
+                        True,
+                        event.order_id,
+                    )
+                    await self._broadcast("position_closed", {"symbol": event.symbol, "trade": trade_info})
+
+    async def _on_ws_price_tick(
+        self, symbol: str, price: float, change_24h_pct: float | None, ts: float
+    ) -> None:
+        """Receive sub-second exchange WS price ticks, broadcast to UI, and guard SL/TP."""
+        self.last_prices[symbol] = price
+        self.last_price_timestamps[symbol] = ts
+        self.last_heartbeat_at = ts
+
+        await self._broadcast(
+            "price_tick",
+            {
+                "symbol": symbol,
+                "price": round(price, 6),
+                "change_24h_pct": round(change_24h_pct, 2) if change_24h_pct is not None else None,
+            },
+        )
+
+        # Sub-second SL / TP watch on open positions without blocking ticks
+        if self._cycle_lock.locked():
+            return
+        pos = self.db.get_position(symbol)
+        if pos is None:
+            return
+        pos_side = str(pos.get("side", "LONG")).upper()
+        sl = float(pos["stop_loss"])
+        tp = float(pos["take_profit"])
+        hit_sl = (price >= sl) if pos_side == "SHORT" else (price <= sl)
+        hit_tp = (price <= tp) if pos_side == "SHORT" else (price >= tp)
+        if hit_sl or hit_tp:
+            async with self._cycle_lock:
+                fresh_pos = self.db.get_position(symbol)
+                if fresh_pos is None:
+                    return
+                fresh_side = str(fresh_pos.get("side", "LONG")).upper()
+                f_sl = float(fresh_pos["stop_loss"])
+                f_tp = float(fresh_pos["take_profit"])
+                f_hit_sl = (price >= f_sl) if fresh_side == "SHORT" else (price <= f_sl)
+                f_hit_tp = (price <= f_tp) if fresh_side == "SHORT" else (price >= f_tp)
+                if f_hit_sl:
+                    trade_info = await asyncio.to_thread(
+                        self._close_position_sync, fresh_pos, price, "STOP_LOSS_WS"
+                    )
+                    await self._broadcast("position_closed", {"symbol": symbol, "trade": trade_info})
+                elif f_hit_tp:
+                    trade_info = await asyncio.to_thread(
+                        self._close_position_sync, fresh_pos, price, "TAKE_PROFIT_WS"
+                    )
+                    await self._broadcast("position_closed", {"symbol": symbol, "trade": trade_info})
+
+    def _check_data_freshness(self, symbol: str, df: Any, timeframe: str) -> tuple[bool, str]:
+        """Block new entries if market data is stale beyond max_data_staleness_sec."""
+        if self.market_data.offline_mode:
+            return True, "OK"
+        now = time.time()
+        last_tick = self.last_price_timestamps.get(symbol, 0.0)
+        if last_tick > 0 and (now - last_tick) <= self.config.max_data_staleness_sec:
+            return True, "OK"
+        if df is not None and not df.empty and "timestamp" in df.columns:
+            last_bar_sec = float(df["timestamp"].iloc[-1]) / 1000.0
+            step_sec = TIMEFRAME_MS.get(timeframe, 3_600_000) / 1000.0
+            age_sec = now - last_bar_sec
+            if age_sec <= (step_sec + self.config.max_data_staleness_sec):
+                return True, "OK"
+            return False, f"Data {symbol} usang ({int(age_sec)}s > batas {int(step_sec + self.config.max_data_staleness_sec)}s)."
+        return False, f"Data pasar {symbol} tidak tersedia."
+
+    @staticmethod
+    def _check_loss_cooldown(state: dict[str, Any]) -> tuple[bool, str]:
+        """Return (can_trade, message) based on consecutive-loss lockout timestamp."""
+        until_str = str(state.get("loss_cooldown_until") or "").strip()
+        if not until_str:
+            return True, "OK"
+        try:
+            until_dt = datetime.fromisoformat(until_str)
+            if until_dt.tzinfo is None:
+                until_dt = until_dt.replace(tzinfo=timezone.utc)
+            now_dt = datetime.now(timezone.utc)
+            if now_dt < until_dt:
+                rem_min = max(1, int((until_dt - now_dt).total_seconds() // 60))
+                return False, f"Cooldown kerugian beruntun aktif ({rem_min} menit tersisa)."
+        except ValueError:
+            pass
+        return True, "OK"
+
+    def _record_trade_outcome_streak(self, realized_pnl: float) -> None:
+        state = self.db.get_account_state()
+        if realized_pnl < 0:
+            streak = int(state.get("consecutive_losses", 0)) + 1
+            cooldown_until = str(state.get("loss_cooldown_until") or "")
+            if streak >= self.config.max_consecutive_losses:
+                until_dt = datetime.now(timezone.utc) + timedelta(minutes=self.config.loss_cooldown_minutes)
+                cooldown_until = until_dt.replace(microsecond=0).isoformat()
+                self.notifier.notify_risk_or_drift(
+                    title=f"LOSS COOLDOWN AKTIF ({streak}x LOSS BERUNTUN)",
+                    message=(
+                        f"Entry baru dijeda otomatis selama {self.config.loss_cooldown_minutes} menit "
+                        f"hingga {cooldown_until} UTC untuk mencegah overtrading."
+                    ),
+                    level="warning",
+                )
+            self.db.update_account_state(consecutive_losses=streak, loss_cooldown_until=cooldown_until)
+        else:
+            if int(state.get("consecutive_losses", 0)) > 0 or state.get("loss_cooldown_until"):
+                self.db.update_account_state(consecutive_losses=0, loss_cooldown_until="")
+
+    def reconcile_exchange_sync(self) -> dict[str, Any]:
+        """Reconcile SQLite positions/cash with live exchange balances & open orders."""
+        state = self.db.get_account_state()
+        open_positions = self.db.get_positions()
+        report = self.broker.reconcile_portfolio(open_positions, state["cash"])
+
+        # Auto-rearm missing exchange-native SL orders on open positions
+        if report.missing_sl_symbols and self.broker.mode != "PAPER_LOCAL":
+            pos_by_sym = {p["symbol"]: p for p in open_positions}
+            for sym in list(report.missing_sl_symbols):
+                p = pos_by_sym.get(sym)
+                if p and float(p.get("stop_loss", 0.0)) > 0:
+                    p_side = str(p.get("side", "LONG")).upper()
+                    prot = self.broker.place_protective_orders(
+                        sym, float(p["qty"]), float(p["stop_loss"]), pos_side=p_side
+                    )
+                    if prot.get("sl_order_id"):
+                        self.db.upsert_position(
+                            symbol=sym,
+                            qty=p["qty"],
+                            entry_price=p["entry_price"],
+                            stop_loss=p["stop_loss"],
+                            take_profit=p["take_profit"],
+                            highest_price=p["highest_price"],
+                            atr_at_entry=p["atr_at_entry"],
+                            opened_at=p["opened_at"],
+                            ai_log_id=p.get("ai_log_id"),
+                            notes=p.get("notes", ""),
+                            broker_mode=p.get("broker_mode", self.broker.mode),
+                            exchange_order_id=p.get("exchange_order_id", ""),
+                            tp1_price=float(p.get("tp1_price", 0.0) or 0.0),
+                            tp1_hit=bool(p.get("tp1_hit", False)),
+                            initial_qty=float(p.get("initial_qty") or p["qty"]),
+                            sl_order_id=prot["sl_order_id"],
+                            tp_order_id=p.get("tp_order_id", ""),
+                            client_order_id=p.get("client_order_id", ""),
+                            side=p_side,
+                            leverage=int(p.get("leverage", 1) or 1),
+                            margin_used=float(p.get("margin_used", 0.0) or 0.0),
+                            liquidation_price=float(p.get("liquidation_price", 0.0) or 0.0),
+                        )
+
+        rep_dict = report.to_dict()
+        self.last_reconciliation = rep_dict
+        if report.discrepancies:
+            self.notifier.notify_risk_or_drift(
+                title=f"EXCHANGE RECONCILIATION ALERT ({self.broker.mode})",
+                message="; ".join(report.discrepancies[:4]),
+                level="warning",
+            )
+        return rep_dict
+
+    def run_backup_sync(self) -> dict[str, Any]:
+        """Run crash-consistent SQLite hot backup and prune older archives."""
+        res = backup_sqlite_database(
+            db_path=self.config.db_path,
+            backups_dir=self.config.backups_dir,
+            keep_count=self.config.backup_keep_count,
+        )
+        self.last_backup = res
+        return res
+
+    def get_ops_health(self) -> dict[str, Any]:
+        """Return detailed production operational health & telemetry."""
+        now = time.time()
+        state = self.db.get_account_state()
+        db_size_kb = (
+            round(self.config.db_path.stat().st_size / 1024.0, 1)
+            if self.config.db_path.exists()
+            else 0.0
+        )
+        return {
+            "status": "ok",
+            "version": "7.1",
+            "uptime_sec": int(now - self.started_at),
+            "heartbeat_age_sec": round(now - self.last_heartbeat_at, 1),
+            "last_cycle_at": self.last_cycle_at,
+            "execution_mode": self.broker.mode,
+            "market_type": self.config.market_type,
+            "enable_short_selling": self.config.enable_short_selling,
+            "futures_leverage": self.config.futures_leverage,
+            "labeling_mode": self.config.labeling_mode,
+            "enable_alpha_features": self.config.enable_alpha_features,
+            "enable_prob_calibration": self.config.enable_prob_calibration,
+            "live_trading_armed": self.broker.live_trading_armed,
+            "order_type": self.broker.order_type,
+            "exchange_native_sl_tp": self.broker.enable_exchange_native_sl_tp,
+            "enable_auto_scanner": self.config.enable_auto_scanner,
+            "enable_correlation_guard": self.config.enable_correlation_guard,
+            "max_pair_correlation": self.config.max_pair_correlation,
+            "telegram_bot": self.telegram_bot.status_dict(),
+            "last_scanner": self.last_scanner_result,
+            "ws_stream": self.ws_stream.status_dict(),
+            "user_ws_stream": self.user_ws_stream.status_dict(),
+            "stale_data_symbols": list(self.stale_data_symbols),
+            "consecutive_losses": int(state.get("consecutive_losses", 0)),
+            "loss_cooldown_until": str(state.get("loss_cooldown_until") or ""),
+            "last_reconciliation": self.last_reconciliation,
+            "db_size_kb": db_size_kb,
+            "last_backup": self.last_backup,
+            "backups": list_backups(self.config.backups_dir)[:10],
+            "last_error": self.last_error,
+        }
+
+    async def _background_loop(self) -> None:
+        logger.info("Trading background loop started (interval=%ss)", self.config.poll_interval_seconds)
+        while not self._stop_event.is_set():
+            state = self.db.get_account_state()
+            if not state["bot_running"]:
+                break
+            try:
+                await self.run_cycle(log_neutral=False)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = str(exc)
+                logger.exception("Error during trading cycle: %s", exc)
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=float(self.config.poll_interval_seconds)
+                )
+            except asyncio.TimeoutError:
+                continue
+
+    async def run_cycle(
+        self,
+        symbols: list[str] | None = None,
+        log_neutral: bool = True,
+        force_ai: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a full scan -> Derivatives -> Drift/Retrain -> Ensemble -> Gemini -> Risk -> Broker cycle."""
+        target_syms = list(symbols or self.config.watchlist_symbols)
+        async with self._cycle_lock:
+            await self._broadcast(
+                "bot_activity",
+                {
+                    "stage": "SCANNING",
+                    "symbols": target_syms,
+                    "message": f"Memindai {len(target_syms)} instrumen (Alpha 46F + Gemini AI)...",
+                },
+            )
+            result = await asyncio.to_thread(
+                self._run_cycle_sync,
+                target_syms,
+                log_neutral,
+                force_ai,
+            )
+            await self._broadcast("cycle_complete", result)
+            return result
+
+    def _fetch_enriched_ohlcv(self, symbol: str, timeframe: str, limit: int) -> Any:
+        df = self.market_data.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit, use_cache=True)
+        enriched = self.derivatives_service.enrich_ohlcv(
+            df,
+            symbol=symbol,
+            timeframe=timeframe,
+            enabled=self.config.enable_derivatives_features,
+        )
+        if self.config.enable_alpha_features and symbol.upper().strip() != "BTC/USDT":
+            try:
+                btc_df = self.market_data.fetch_ohlcv("BTC/USDT", timeframe=timeframe, limit=limit, use_cache=True)
+                enriched = merge_btc_context_causal(enriched, btc_df)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("BTC context merge skipped for %s: %s", symbol, exc)
+        return enriched
+
+    def retrain_symbol_sync(
+        self,
+        symbol: str,
+        timeframe: str | None = None,
+        bars: int | None = None,
+        trigger_reason: str = "MANUAL",
+    ) -> dict[str, Any]:
+        """Train/retrain ensemble model for a symbol and record history in SQLite."""
+        sym = symbol.upper().strip()
+        tf = timeframe or self.config.timeframe
+        limit = bars or self.config.history_bars
+        df = self._fetch_enriched_ohlcv(sym, tf, limit)
+        wf = self.model_manager.train_walk_forward(sym, tf, df, n_splits=5, save=True)
+        self.db.archive_evaluated_predictions(sym, tf)
+        m = wf.metrics
+        self.db.insert_model_history(
+            symbol=sym,
+            timeframe=tf,
+            trigger_reason=trigger_reason,
+            oos_roc_auc=m.get("oos_roc_auc", 0.5),
+            lgbm_auc=m.get("lgbm_oos_roc_auc", 0.5),
+            xgb_auc=m.get("xgb_oos_roc_auc", 0.5),
+            oos_accuracy=m.get("oos_accuracy", 0.5),
+            samples=m.get("usable_samples", 0),
+            notes=m.get("model_type", "Ensemble"),
+        )
+        if trigger_reason in ("DRIFT", "SCHEDULED"):
+            self.notifier.notify_risk_or_drift(
+                title=f"AUTO-RETRAIN SELESAI · {sym} ({trigger_reason})",
+                message=f"Model {sym} ({tf}) dilatih ulang otomatis karena {trigger_reason}.",
+                level="info",
+                fields=[
+                    ("Ensemble OOS AUC", f"{m.get('oos_roc_auc', 0):.3f}"),
+                    ("LGBM / XGB AUC", f"{m.get('lgbm_oos_roc_auc', 0):.3f} / {m.get('xgb_oos_roc_auc', 0):.3f}"),
+                    ("OOS Accuracy", f"{m.get('oos_accuracy', 0):.1%}"),
+                ],
+            )
+        return {
+            "symbol": wf.symbol,
+            "timeframe": wf.timeframe,
+            "trigger_reason": trigger_reason,
+            "metrics": wf.metrics,
+            "top_features": wf.top_features,
+            "model_file": wf.model_path.name if wf.model_path else None,
+        }
+
+    def get_drift_overview(self) -> dict[str, Any]:
+        """Return drift assessment for every watchlist symbol plus retraining history."""
+        tf = self.config.timeframe
+        items: list[dict[str, Any]] = []
+        for sym in self.config.watchlist_symbols:
+            bundle = self.model_manager.load_bundle(sym, tf)
+            metrics = bundle.get("metrics") if bundle else None
+            assessment = self.drift_monitor.assess_health(sym, tf, metrics)
+            items.append(assessment.to_dict())
+        return {
+            "timeframe": tf,
+            "auto_retrain_enabled": self.config.auto_retrain_enabled,
+            "retrain_interval_days": self.config.retrain_interval_days,
+            "drift_accuracy_drop_pct": self.config.drift_accuracy_drop_pct,
+            "symbols": items,
+            "history": self.db.get_model_history(limit=30),
+        }
+
+    def run_scanner_sync(
+        self,
+        top_n: int | None = None,
+        min_volume_usd: float | None = None,
+        apply_watchlist: bool = False,
+        injected_tickers: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Scan liquid pairs and optionally rotate watchlist safely without dropping open positions."""
+        res = self.scanner.scan(
+            top_n=top_n or self.config.scanner_top_n,
+            min_volume_usd=min_volume_usd or self.config.scanner_min_volume_usd,
+            injected_tickers=injected_tickers,
+        )
+        applied_watchlist: list[str] | None = None
+        if apply_watchlist and res.get("recommended_watchlist"):
+            open_syms = [p["symbol"] for p in self.db.get_positions()]
+            merged = DynamicPairScanner.merge_watchlist_safely(
+                recommended=res["recommended_watchlist"],
+                open_position_symbols=open_syms,
+                max_size=max(len(res["recommended_watchlist"]), 4),
+            )
+            self.config.watchlist = ",".join(merged)
+            self.db.set_runtime_settings({"watchlist": merged})
+            self.ws_stream.reconfigure(
+                exchange_id=self.config.exchange_id,
+                symbols=merged,
+            )
+            applied_watchlist = merged
+        res["applied_watchlist"] = applied_watchlist or self.config.watchlist_symbols
+        res["watchlist_applied"] = bool(applied_watchlist)
+        self.last_scanner_result = res
+        self._last_auto_scan_ts = time.time()
+        return res
+
+    def _run_cycle_sync(
+        self,
+        symbols: list[str],
+        log_neutral: bool,
+        force_ai: bool,
+    ) -> dict[str, Any]:
+        self.last_error = None
+        timeframe = self.config.timeframe
+        events: list[dict[str, Any]] = []
+
+        if (
+            self.config.enable_auto_scanner
+            and (time.time() - self._last_auto_scan_ts) >= float(self.config.scanner_refresh_minutes) * 60.0
+        ):
+            try:
+                scan_res = self.run_scanner_sync(apply_watchlist=True)
+                if scan_res.get("applied_watchlist"):
+                    symbols = list(scan_res["applied_watchlist"])
+                    events.append({"symbol": "SCANNER", "action": "WATCHLIST_ROTATED", "watchlist": symbols})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Auto-scanner cycle rotation skipped: %s", exc)
+
+        open_positions = self.db.get_positions()
+        all_symbols = list(dict.fromkeys([p["symbol"] for p in open_positions] + [s.upper() for s in symbols]))
+        ohlcv_by_symbol: dict[str, Any] = {}
+
+        for sym in all_symbols:
+            try:
+                df = self._fetch_enriched_ohlcv(sym, timeframe, self.config.history_bars)
+                ohlcv_by_symbol[sym] = df
+                live_price = self.market_data.fetch_ticker_price(sym)
+                self.last_prices[sym] = live_price
+                self.last_price_timestamps[sym] = time.time()
+                self.latest_derivatives[sym] = self.derivatives_service.fetch_live_snapshot(sym, timeframe)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed refreshing market data for %s: %s", sym, exc)
+                if sym in ohlcv_by_symbol:
+                    self.last_prices[sym] = float(ohlcv_by_symbol[sym]["close"].iloc[-1])
+
+        self.last_heartbeat_at = time.time()
+        self.stale_data_symbols = []
+        for sym in [s.upper() for s in symbols]:
+            fresh_ok, _ = self._check_data_freshness(sym, ohlcv_by_symbol.get(sym), timeframe)
+            if not fresh_ok:
+                self.stale_data_symbols.append(sym)
+
+        # Day rollover check, daily summary notification & automatic online SQLite backup
+        state = self.db.get_account_state()
+        today = utc_today_str()
+        current_equity = self._compute_equity(state["cash"], open_positions)
+        if state["day_start_date"] != today:
+            if state.get("last_daily_summary_date") != today and self.config.notify_daily_summary:
+                self.notifier.notify_daily_report(self.get_portfolio_summary(refresh_prices=False))
+            if self.config.auto_backup_enabled and not self.market_data.offline_mode:
+                try:
+                    self.run_backup_sync()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Daily auto-backup failed: %s", exc)
+            state = self.db.update_account_state(
+                day_start_equity=current_equity,
+                day_start_date=today,
+                last_daily_summary_date=today,
+            )
+
+        # Step 1: Check SL -> Partial TP1 (+Break-Even SL) -> TP2 / Trailing Stops on open positions
+        for pos in list(open_positions):
+            sym = pos["symbol"]
+            pos_side = str(pos.get("side", "LONG")).upper()
+            pos_lev = max(1, int(pos.get("leverage", 1) or 1))
+            pos_margin = float(pos.get("margin_used", 0.0) or 0.0)
+            pos_liq = float(pos.get("liquidation_price", 0.0) or 0.0)
+            price = self.last_prices.get(sym, pos["entry_price"])
+            df = ohlcv_by_symbol.get(sym)
+            bar_low = price
+            bar_high = price
+            latest_atr = pos["atr_at_entry"]
+            if df is not None and not df.empty:
+                last_bar = df.iloc[-1]
+                bar_low = min(price, float(last_bar["low"]))
+                bar_high = max(price, float(last_bar["high"]))
+
+            sl_hit = (bar_high >= pos["stop_loss"]) if pos_side == "SHORT" else (bar_low <= pos["stop_loss"])
+            if sl_hit:
+                trade_info = self._close_position_sync(pos, pos["stop_loss"], "STOP_LOSS")
+                events.append({"symbol": sym, "action": "STOP_LOSS", "trade": trade_info})
+                continue
+
+            if not pos.get("tp1_hit", False):
+                pt = self.risk_manager.evaluate_partial_tp1(
+                    entry_price=pos["entry_price"],
+                    current_stop_loss=pos["stop_loss"],
+                    tp1_price=float(pos.get("tp1_price", 0.0) or 0.0),
+                    tp1_hit=bool(pos.get("tp1_hit", False)),
+                    qty=pos["qty"],
+                    bar_high=bar_high,
+                    side=pos_side,
+                    bar_low=bar_low,
+                )
+                if pt.triggered:
+                    pt_info = self._partial_close_tp1_sync(pos, pt)
+                    events.append({"symbol": sym, "action": "PARTIAL_TP1", "trade": pt_info})
+                    pos = self.db.get_position(sym)
+                    if pos is None:
+                        continue
+                    pos_margin = float(pos.get("margin_used", 0.0) or 0.0)
+
+            tp_hit = (bar_low <= pos["take_profit"]) if pos_side == "SHORT" else (bar_high >= pos["take_profit"])
+            if tp_hit:
+                trade_info = self._close_position_sync(pos, pos["take_profit"], "TAKE_PROFIT")
+                events.append({"symbol": sym, "action": "TAKE_PROFIT", "trade": trade_info})
+            else:
+                new_sl, new_extreme = self.risk_manager.update_trailing_stop(
+                    entry_price=pos["entry_price"],
+                    current_stop_loss=pos["stop_loss"],
+                    highest_price=pos["highest_price"],
+                    current_high=bar_high,
+                    atr=latest_atr,
+                    side=pos_side,
+                    current_low=bar_low,
+                )
+                sl_tightened = (new_sl < pos["stop_loss"]) if pos_side == "SHORT" else (new_sl > pos["stop_loss"])
+                extreme_improved = (
+                    (new_extreme < pos["highest_price"])
+                    if pos_side == "SHORT"
+                    else (new_extreme > pos["highest_price"])
+                )
+                if sl_tightened or extreme_improved:
+                    new_sl_order_id = pos.get("sl_order_id", "")
+                    if (
+                        sl_tightened
+                        and pos.get("broker_mode") == self.broker.mode
+                        and self.broker.mode != "PAPER_LOCAL"
+                    ):
+                        new_sl_order_id = self.broker.replace_stop_loss_order(
+                            symbol=sym,
+                            qty=pos["qty"],
+                            new_stop_loss=new_sl,
+                            old_sl_order_id=new_sl_order_id,
+                            pos_side=pos_side,
+                        )
+                    self.db.upsert_position(
+                        symbol=sym,
+                        qty=pos["qty"],
+                        entry_price=pos["entry_price"],
+                        stop_loss=new_sl,
+                        take_profit=pos["take_profit"],
+                        highest_price=new_extreme,
+                        atr_at_entry=pos["atr_at_entry"],
+                        opened_at=pos["opened_at"],
+                        ai_log_id=pos.get("ai_log_id"),
+                        notes=pos.get("notes", ""),
+                        broker_mode=pos.get("broker_mode", self.broker.mode),
+                        exchange_order_id=pos.get("exchange_order_id", ""),
+                        tp1_price=float(pos.get("tp1_price", 0.0) or 0.0),
+                        tp1_hit=bool(pos.get("tp1_hit", False)),
+                        initial_qty=float(pos.get("initial_qty") or pos["qty"]),
+                        sl_order_id=new_sl_order_id,
+                        tp_order_id=pos.get("tp_order_id", ""),
+                        client_order_id=pos.get("client_order_id", ""),
+                        side=pos_side,
+                        leverage=pos_lev,
+                        margin_used=pos_margin,
+                        liquidation_price=pos_liq,
+                    )
+
+        # Step 2: Drift Evaluation, Auto-Retraining, Ensemble + Regime Inference, Gemini & Execution
+        for sym in [s.upper() for s in symbols]:
+            df = ohlcv_by_symbol.get(sym)
+            if df is None or len(df) < 180:
+                continue
+
+            # Evaluate historical prediction outcomes & check drift/retrain schedule
+            self.drift_monitor.evaluate_pending_predictions(sym, timeframe, df)
+            bundle = self.model_manager.load_bundle(sym, timeframe)
+            if bundle is not None and self.config.auto_retrain_enabled:
+                health = self.drift_monitor.assess_health(sym, timeframe, bundle.get("metrics"))
+                if health.should_retrain and health.trigger_reason in ("DRIFT", "SCHEDULED"):
+                    retrain_res = self.retrain_symbol_sync(sym, timeframe, trigger_reason=health.trigger_reason)
+                    events.append(
+                        {
+                            "symbol": sym,
+                            "action": f"AUTO_RETRAIN_{health.trigger_reason}",
+                            "oos_roc_auc": retrain_res["metrics"].get("oos_roc_auc"),
+                        }
+                    )
+
+            had_model_before = self.model_manager.load_bundle(sym, timeframe) is not None
+            ml_snap = self.model_manager.predict_latest(sym, timeframe, df, auto_train=True)
+            if not had_model_before:
+                m = ml_snap.model_metrics
+                self.db.insert_model_history(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    trigger_reason="INITIAL_TRAIN",
+                    oos_roc_auc=m.get("oos_roc_auc", 0.5),
+                    lgbm_auc=m.get("lgbm_oos_roc_auc", 0.5),
+                    xgb_auc=m.get("xgb_oos_roc_auc", 0.5),
+                    oos_accuracy=m.get("oos_accuracy", 0.5),
+                    samples=m.get("usable_samples", 0),
+                    notes=m.get("model_type", "Ensemble"),
+                )
+
+            # Track prediction for live drift scoring
+            self.drift_monitor.record_prediction(
+                symbol=sym,
+                timeframe=timeframe,
+                bar_timestamp=ml_snap.bar_timestamp,
+                entry_price=ml_snap.price,
+                prob_up=ml_snap.ensemble_prob,
+                horizon_bars=self.config.horizon_bars,
+                target_return_pct=self.config.target_return_pct,
+            )
+
+            live_price = self.last_prices.get(sym, ml_snap.price)
+            deriv_snap = self.latest_derivatives.get(sym)
+            ensemble_info = {
+                "lgbm_prob": ml_snap.lgbm_prob,
+                "xgb_prob": ml_snap.xgb_prob,
+                "ensemble_prob": ml_snap.ensemble_prob,
+                "regime": ml_snap.regime,
+                "active_strategy": ml_snap.active_strategy,
+                "regime_size_factor": ml_snap.regime_size_factor,
+            }
+            held_pos = self.db.get_position(sym)
+
+            self.latest_scans[sym] = {
+                "symbol": sym,
+                "timeframe": timeframe,
+                "price": round(live_price, 4),
+                "prob_up": ml_snap.prob_up,
+                "lgbm_prob": ml_snap.lgbm_prob,
+                "xgb_prob": ml_snap.xgb_prob,
+                "ensemble_prob": ml_snap.ensemble_prob,
+                "meta_confidence": getattr(ml_snap, "meta_confidence", 0.0),
+                "calibrated": getattr(ml_snap, "calibrated", False),
+                "regime": ml_snap.regime,
+                "active_strategy": ml_snap.active_strategy,
+                "regime_size_factor": ml_snap.regime_size_factor,
+                "signal": ml_snap.signal,
+                "confidence": ml_snap.confidence,
+                "technicals": ml_snap.technicals,
+                "derivatives": deriv_snap,
+                "updated_at": utc_now_iso(),
+            }
+
+            # Case A: Open position & ML emits opposite exit signal -> close position
+            held_side = str(held_pos.get("side", "LONG")).upper() if held_pos is not None else "LONG"
+            should_signal_close = held_pos is not None and (
+                (held_side == "LONG" and ml_snap.signal == "SELL")
+                or (held_side == "SHORT" and ml_snap.signal == "BUY")
+            )
+            if held_pos is not None and should_signal_close:
+                news = self.news_feed.fetch_recent_news(sym, limit=6)
+                env = self.gemini_validator.validate_signal(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    ml_signal=ml_snap.signal,
+                    ml_prob_up=ml_snap.prob_up,
+                    technicals=ml_snap.technicals,
+                    news_items=news,
+                    force_refresh=force_ai,
+                    derivatives=deriv_snap,
+                    ensemble_info=ensemble_info,
+                    action_context="SHORT_EXIT" if held_side == "SHORT" else "LONG_EXIT",
+                )
+                close_action = "BUY_CLOSED" if held_side == "SHORT" else "SELL_CLOSED"
+                close_reason = "ML_BUY_EXIT" if held_side == "SHORT" else "ML_SELL_SIGNAL"
+                ai_log_id = self.db.insert_ai_log(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    ml_prob_up=ml_snap.prob_up,
+                    ml_signal=ml_snap.signal,
+                    decision=env.result.decision,
+                    sentiment_score=env.result.sentiment_score,
+                    confidence=env.result.confidence,
+                    size_multiplier=env.result.size_multiplier,
+                    market_regime=env.result.market_regime,
+                    key_catalysts=env.result.key_catalysts,
+                    reasoning=env.result.reasoning,
+                    model_used=env.model_used,
+                    source=env.source,
+                    price=live_price,
+                    executed_action=close_action,
+                )
+                trade_info = self._close_position_sync(held_pos, live_price, close_reason, ai_log_id=ai_log_id)
+                events.append({"symbol": sym, "action": close_action, "trade": trade_info})
+                continue
+
+            # Case B: Flat & ML emits BUY (LONG) or SELL (Futures SHORT) -> check gates -> Gemini -> enter
+            can_open_short = (
+                self.config.market_type == "futures"
+                and self.config.enable_short_selling
+                and ml_snap.signal == "SELL"
+            )
+            if held_pos is None and (ml_snap.signal == "BUY" or can_open_short):
+                entry_pos_side = "SHORT" if can_open_short else "LONG"
+                fresh_ok, fresh_msg = self._check_data_freshness(sym, df, timeframe)
+                if not fresh_ok:
+                    events.append({"symbol": sym, "action": "STALE_DATA_BLOCKED", "reason": fresh_msg})
+                    continue
+
+                state_pre = self.db.get_account_state()
+                cool_ok, cool_msg = self._check_loss_cooldown(state_pre)
+                if not cool_ok:
+                    events.append({"symbol": sym, "action": "LOSS_COOLDOWN_BLOCKED", "reason": cool_msg})
+                    continue
+
+                news = self.news_feed.fetch_recent_news(sym, limit=6)
+                env = self.gemini_validator.validate_signal(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    ml_signal=ml_snap.signal,
+                    ml_prob_up=ml_snap.prob_up,
+                    technicals=ml_snap.technicals,
+                    news_items=news,
+                    force_refresh=force_ai,
+                    derivatives=deriv_snap,
+                    ensemble_info=ensemble_info,
+                    action_context="SHORT_ENTRY" if entry_pos_side == "SHORT" else "LONG_ENTRY",
+                )
+                state = self.db.get_account_state()
+                current_positions = self.db.get_positions()
+                equity = self._compute_equity(state["cash"], current_positions)
+
+                if env.result.decision == "VETO" or env.result.size_multiplier <= 0.0:
+                    self.db.insert_ai_log(
+                        symbol=sym,
+                        timeframe=timeframe,
+                        ml_prob_up=ml_snap.prob_up,
+                        ml_signal=ml_snap.signal,
+                        decision=env.result.decision,
+                        sentiment_score=env.result.sentiment_score,
+                        confidence=env.result.confidence,
+                        size_multiplier=env.result.size_multiplier,
+                        market_regime=env.result.market_regime,
+                        key_catalysts=env.result.key_catalysts,
+                        reasoning=env.result.reasoning,
+                        model_used=env.model_used,
+                        source=env.source,
+                        price=live_price,
+                        executed_action="AI_VETOED",
+                    )
+                    self.notifier.notify_ai_veto(
+                        symbol=sym,
+                        ml_prob=ml_snap.prob_up,
+                        price=live_price,
+                        regime=ml_snap.regime,
+                        reasoning=env.result.reasoning,
+                    )
+                    events.append({"symbol": sym, "action": "AI_VETOED"})
+                    continue
+
+                combined_mult = env.result.size_multiplier * ml_snap.regime_size_factor
+                returns_by_symbol = {
+                    s_key: np.log(s_df["close"] / s_df["close"].shift(1)).dropna()
+                    for s_key, s_df in ohlcv_by_symbol.items()
+                    if s_df is not None and len(s_df) >= 25
+                }
+                corr_guard = self.risk_manager.evaluate_correlation_and_heat(
+                    candidate_symbol=sym,
+                    candidate_side=entry_pos_side,
+                    candidate_returns=returns_by_symbol.get(sym),
+                    open_positions=current_positions,
+                    returns_by_symbol=returns_by_symbol,
+                    equity=equity,
+                )
+                if not corr_guard.allowed:
+                    self.db.insert_ai_log(
+                        symbol=sym,
+                        timeframe=timeframe,
+                        ml_prob_up=ml_snap.prob_up,
+                        ml_signal=ml_snap.signal,
+                        decision=env.result.decision,
+                        sentiment_score=env.result.sentiment_score,
+                        confidence=env.result.confidence,
+                        size_multiplier=0.0,
+                        market_regime=env.result.market_regime,
+                        key_catalysts=env.result.key_catalysts,
+                        reasoning=f"{env.result.reasoning} [Correlation Guard: {corr_guard.reason}]",
+                        model_used=env.model_used,
+                        source=env.source,
+                        price=live_price,
+                        executed_action="CORRELATION_BLOCKED",
+                    )
+                    events.append({"symbol": sym, "action": "CORRELATION_GUARD_BLOCKED", "reason": corr_guard.reason})
+                    continue
+                combined_mult *= corr_guard.size_multiplier
+
+                planner = (
+                    self.risk_manager.plan_short_entry
+                    if entry_pos_side == "SHORT"
+                    else self.risk_manager.plan_long_entry
+                )
+                plan = planner(
+                    symbol=sym,
+                    market_price=live_price,
+                    atr=ml_snap.atr,
+                    cash=state["cash"],
+                    equity=equity,
+                    peak_equity=max(state["peak_equity"], equity),
+                    day_start_equity=state["day_start_equity"],
+                    open_positions_count=len(current_positions),
+                    kill_switch=state["kill_switch"],
+                    ai_size_multiplier=combined_mult,
+                )
+                if plan.approved:
+                    current_exposure = sum(
+                        p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"])
+                        for p in current_positions
+                    )
+                    try:
+                        fill = self.broker.execute_entry(
+                            pos_side=entry_pos_side,
+                            symbol=sym,
+                            qty=plan.qty,
+                            market_price=live_price,
+                            expected_entry=plan.entry_price,
+                            expected_fee=plan.fee,
+                            expected_slippage=plan.slippage_cost,
+                            stop_loss=plan.stop_loss,
+                            take_profit=plan.take_profit,
+                            current_total_exposure_usd=current_exposure,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        self.last_error = f"Broker {entry_pos_side} error ({sym}): {exc}"
+                        logger.error("Broker %s execution failed for %s: %s", entry_pos_side, sym, exc)
+                        events.append({"symbol": sym, "action": "BROKER_ERROR", "reason": str(exc)})
+                        continue
+
+                    open_action = "SHORT_OPENED" if entry_pos_side == "SHORT" else "BUY_OPENED"
+                    ai_log_id = self.db.insert_ai_log(
+                        symbol=sym,
+                        timeframe=timeframe,
+                        ml_prob_up=ml_snap.prob_up,
+                        ml_signal=ml_snap.signal,
+                        decision=env.result.decision,
+                        sentiment_score=env.result.sentiment_score,
+                        confidence=env.result.confidence,
+                        size_multiplier=round(combined_mult, 2),
+                        market_regime=env.result.market_regime,
+                        key_catalysts=env.result.key_catalysts,
+                        reasoning=env.result.reasoning,
+                        model_used=env.model_used,
+                        source=env.source,
+                        price=fill.fill_price,
+                        executed_action=f"{open_action} ({fill.broker_mode})",
+                    )
+                    lev = max(1, int(plan.leverage or 1))
+                    actual_margin = fill.notional / lev
+                    new_cash = state["cash"] - (actual_margin + fill.fee)
+                    self.db.update_account_state(cash=new_cash)
+                    self.db.upsert_position(
+                        symbol=sym,
+                        qty=fill.qty,
+                        entry_price=fill.fill_price,
+                        stop_loss=plan.stop_loss,
+                        take_profit=plan.take_profit,
+                        highest_price=fill.fill_price,
+                        atr_at_entry=ml_snap.atr,
+                        ai_log_id=ai_log_id,
+                        notes=f"[{entry_pos_side} {lev}x] Ens={ml_snap.prob_up:.1%}, {ml_snap.active_strategy}, AI={env.result.decision}",
+                        broker_mode=fill.broker_mode,
+                        exchange_order_id=fill.exchange_order_id,
+                        tp1_price=plan.tp1_price,
+                        tp1_hit=False,
+                        initial_qty=fill.qty,
+                        sl_order_id=fill.sl_order_id,
+                        tp_order_id=fill.tp_order_id,
+                        client_order_id=fill.client_order_id,
+                        side=entry_pos_side,
+                        leverage=lev,
+                        margin_used=actual_margin,
+                        liquidation_price=plan.liquidation_price,
+                    )
+                    self.notifier.notify_entry(
+                        symbol=f"{sym} ({entry_pos_side} {lev}x)" if (entry_pos_side == "SHORT" or lev > 1) else sym,
+                        entry_price=fill.fill_price,
+                        qty=fill.qty,
+                        stop_loss=plan.stop_loss,
+                        take_profit=plan.take_profit,
+                        ml_prob=ml_snap.prob_up,
+                        regime=f"{ml_snap.regime}/{ml_snap.active_strategy}",
+                        ai_decision=env.result.decision,
+                        broker_mode=fill.broker_mode,
+                        reasoning=env.result.reasoning,
+                    )
+                    events.append(
+                        {
+                            "symbol": sym,
+                            "action": open_action,
+                            "side": entry_pos_side,
+                            "leverage": lev,
+                            "broker_mode": fill.broker_mode,
+                            "exchange_order_id": fill.exchange_order_id,
+                            "qty": round(fill.qty, 6),
+                            "entry_price": round(fill.fill_price, 4),
+                            "stop_loss": round(plan.stop_loss, 4),
+                            "take_profit": round(plan.take_profit, 4),
+                        }
+                    )
+                else:
+                    self.db.insert_ai_log(
+                        symbol=sym,
+                        timeframe=timeframe,
+                        ml_prob_up=ml_snap.prob_up,
+                        ml_signal=ml_snap.signal,
+                        decision=env.result.decision,
+                        sentiment_score=env.result.sentiment_score,
+                        confidence=env.result.confidence,
+                        size_multiplier=round(combined_mult, 2),
+                        market_regime=env.result.market_regime,
+                        key_catalysts=env.result.key_catalysts,
+                        reasoning=f"{env.result.reasoning} [Risk Guardrail: {plan.reason}]",
+                        model_used=env.model_used,
+                        source=env.source,
+                        price=live_price,
+                        executed_action="RISK_BLOCKED",
+                    )
+                    events.append({"symbol": sym, "action": "RISK_BLOCKED", "reason": plan.reason})
+                continue
+
+            # Case C: HOLD or already holding without exit trigger
+            if log_neutral or force_ai:
+                news = self.news_feed.fetch_recent_news(sym, limit=5)
+                env = self.gemini_validator.validate_signal(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    ml_signal=ml_snap.signal,
+                    ml_prob_up=ml_snap.prob_up,
+                    technicals=ml_snap.technicals,
+                    news_items=news,
+                    force_refresh=force_ai,
+                    derivatives=deriv_snap,
+                    ensemble_info=ensemble_info,
+                )
+                self.db.insert_ai_log(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    ml_prob_up=ml_snap.prob_up,
+                    ml_signal=ml_snap.signal,
+                    decision=env.result.decision,
+                    sentiment_score=env.result.sentiment_score,
+                    confidence=env.result.confidence,
+                    size_multiplier=env.result.size_multiplier,
+                    market_regime=env.result.market_regime,
+                    key_catalysts=env.result.key_catalysts,
+                    reasoning=env.result.reasoning,
+                    model_used=env.model_used,
+                    source=env.source,
+                    price=live_price,
+                    executed_action="HOLD_MONITORING" if held_pos else "SCAN_HOLD",
+                )
+                events.append({"symbol": sym, "action": "SCAN_HOLD", "prob_up": ml_snap.prob_up, "regime": ml_snap.regime})
+
+        # Step 3: Record equity snapshot & update peak equity
+        state = self.db.get_account_state()
+        positions_after = self.db.get_positions()
+        positions_value = sum(
+            sum(self._position_margin_and_upnl(p, self.last_prices.get(p["symbol"], p["entry_price"])))
+            for p in positions_after
+        )
+        equity = state["cash"] + positions_value
+        peak_equity = max(state["peak_equity"], equity)
+        dd_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
+        self.db.update_account_state(peak_equity=peak_equity)
+        self.db.insert_equity_snapshot(
+            equity=equity,
+            cash=state["cash"],
+            positions_value=positions_value,
+            drawdown_pct=dd_pct,
+        )
+        self.last_cycle_at = utc_now_iso()
+
+        return {
+            "cycle_at": self.last_cycle_at,
+            "symbols_scanned": [s.upper() for s in symbols],
+            "events": events,
+            "summary": self.get_portfolio_summary(refresh_prices=False),
+        }
+
+    def analyze_symbol_sync(self, symbol: str) -> dict[str, Any]:
+        """Force fresh Ensemble + Regime + Derivatives + Gemini 4 analysis for a single symbol."""
+        sym = symbol.upper().strip()
+        tf = self.config.timeframe
+        df = self._fetch_enriched_ohlcv(sym, tf, self.config.history_bars)
+        price = self.market_data.fetch_ticker_price(sym)
+        self.last_prices[sym] = price
+        deriv_snap = self.derivatives_service.fetch_live_snapshot(sym, tf)
+        self.latest_derivatives[sym] = deriv_snap
+
+        ml_snap = self.model_manager.predict_latest(sym, tf, df, auto_train=True)
+        ensemble_info = {
+            "lgbm_prob": ml_snap.lgbm_prob,
+            "xgb_prob": ml_snap.xgb_prob,
+            "ensemble_prob": ml_snap.ensemble_prob,
+            "regime": ml_snap.regime,
+            "active_strategy": ml_snap.active_strategy,
+            "regime_size_factor": ml_snap.regime_size_factor,
+        }
+        news = self.news_feed.fetch_recent_news(sym, limit=6)
+        env = self.gemini_validator.validate_signal(
+            symbol=sym,
+            timeframe=tf,
+            ml_signal=ml_snap.signal,
+            ml_prob_up=ml_snap.prob_up,
+            technicals=ml_snap.technicals,
+            news_items=news,
+            force_refresh=True,
+            derivatives=deriv_snap,
+            ensemble_info=ensemble_info,
+        )
+        log_id = self.db.insert_ai_log(
+            symbol=sym,
+            timeframe=tf,
+            ml_prob_up=ml_snap.prob_up,
+            ml_signal=ml_snap.signal,
+            decision=env.result.decision,
+            sentiment_score=env.result.sentiment_score,
+            confidence=env.result.confidence,
+            size_multiplier=env.result.size_multiplier,
+            market_regime=env.result.market_regime,
+            key_catalysts=env.result.key_catalysts,
+            reasoning=env.result.reasoning,
+            model_used=env.model_used,
+            source=env.source,
+            price=price,
+            executed_action="ON_DEMAND_ANALYSIS",
+        )
+        self.latest_scans[sym] = {
+            "symbol": sym,
+            "timeframe": tf,
+            "price": round(price, 4),
+            "prob_up": ml_snap.prob_up,
+            "lgbm_prob": ml_snap.lgbm_prob,
+            "xgb_prob": ml_snap.xgb_prob,
+            "ensemble_prob": ml_snap.ensemble_prob,
+            "regime": ml_snap.regime,
+            "active_strategy": ml_snap.active_strategy,
+            "regime_size_factor": ml_snap.regime_size_factor,
+            "signal": ml_snap.signal,
+            "confidence": ml_snap.confidence,
+            "technicals": ml_snap.technicals,
+            "derivatives": deriv_snap,
+            "updated_at": utc_now_iso(),
+        }
+        return {
+            "log_id": log_id,
+            "symbol": sym,
+            "timeframe": tf,
+            "price": round(price, 4),
+            "ml_prob_up": ml_snap.prob_up,
+            "ml_signal": ml_snap.signal,
+            "ensemble": ensemble_info,
+            "derivatives": deriv_snap,
+            "technicals": ml_snap.technicals,
+            "validation": env.result.model_dump(),
+            "model_used": env.model_used,
+            "source": env.source,
+        }
+
+    def manual_close_position_sync(self, symbol: str) -> dict[str, Any]:
+        sym = symbol.upper().strip()
+        pos = self.db.get_position(sym)
+        if pos is None:
+            raise KeyError(f"Tidak ada posisi aktif untuk {sym}.")
+        price = self.market_data.fetch_ticker_price(sym)
+        self.last_prices[sym] = price
+        return self._close_position_sync(pos, price, "MANUAL_CLOSE")
+
+    async def manual_close_position(self, symbol: str) -> dict[str, Any]:
+        """Thread/async-safe manual position close serialized against trading cycles and WS fills."""
+        async with self._cycle_lock:
+            return await asyncio.to_thread(self.manual_close_position_sync, symbol)
+
+    def _partial_close_tp1_sync(self, pos: dict[str, Any], pt: Any) -> dict[str, Any]:
+        """Scale out Partial TP1 qty, update position SL to break-even, and log partial trade."""
+        sym = pos["symbol"]
+        pos_side = str(pos.get("side", "LONG")).upper()
+        pos_lev = max(1, int(pos.get("leverage", 1) or 1))
+        pos_liq = float(pos.get("liquidation_price", 0.0) or 0.0)
+        total_qty = float(pos["qty"])
+        close_qty = float(pt.close_qty)
+        entry_price = float(pos["entry_price"])
+        raw_exit_price = float(pt.raw_exit_price)
+        expected_exit, expected_exit_fee, expected_slip = self.risk_manager.apply_exit_costs(
+            raw_exit_price, close_qty, side=pos_side
+        )
+
+        pos_broker_mode = pos.get("broker_mode", "PAPER_LOCAL")
+        new_sl_order_id = pos.get("sl_order_id", "")
+        if pos_broker_mode in ("EXCHANGE_TESTNET", "EXCHANGE_LIVE") and self.broker.mode == pos_broker_mode:
+            if new_sl_order_id:
+                self.broker.cancel_protective_orders(sym, sl_order_id=new_sl_order_id)
+                new_sl_order_id = ""
+            fill = self.broker.execute_exit(
+                pos_side=pos_side,  # type: ignore[arg-type]
+                symbol=sym,
+                qty=close_qty,
+                raw_exit_price=raw_exit_price,
+                expected_exit=expected_exit,
+                expected_fee=expected_exit_fee,
+                expected_slippage=expected_slip,
+            )
+            exit_price = fill.fill_price
+            exit_fee = fill.fee
+            exit_slip = fill.slippage_cost
+            broker_mode = fill.broker_mode
+            order_id = fill.exchange_order_id
+            new_sl_order_id = self.broker.replace_stop_loss_order(
+                symbol=sym,
+                qty=float(pt.remaining_qty),
+                new_stop_loss=float(pt.new_stop_loss),
+                old_sl_order_id="",
+                pos_side=pos_side,
+            )
+        else:
+            exit_price = expected_exit
+            exit_fee = expected_exit_fee
+            exit_slip = expected_slip
+            broker_mode = "PAPER_LOCAL"
+            order_id = ""
+
+        total_margin = float(pos.get("margin_used", 0.0) or 0.0)
+        if total_margin <= 0.0:
+            total_margin = (total_qty * entry_price) / pos_lev
+        close_frac = min(1.0, close_qty / total_qty) if total_qty > 0 else 1.0
+        margin_released = total_margin * close_frac
+        remaining_margin = max(0.0, total_margin - margin_released)
+        entry_fee = close_qty * entry_price * self.risk_manager.params.fee_rate
+        realized_pnl, realized_pnl_pct = self.risk_manager.compute_pnl(
+            side=pos_side,
+            entry_price=entry_price,
+            exit_price=exit_price,
+            qty=close_qty,
+            entry_fee=entry_fee,
+            exit_fee=exit_fee,
+            margin_used=margin_released,
+        )
+
+        state = self.db.get_account_state()
+        self.db.update_account_state(cash=state["cash"] + margin_released + entry_fee + realized_pnl)
+        new_extreme = (
+            min(float(pos["highest_price"]), raw_exit_price)
+            if pos_side == "SHORT"
+            else max(float(pos["highest_price"]), raw_exit_price)
+        )
+        self.db.upsert_position(
+            symbol=sym,
+            qty=float(pt.remaining_qty),
+            entry_price=entry_price,
+            stop_loss=float(pt.new_stop_loss),
+            take_profit=float(pos["take_profit"]),
+            highest_price=new_extreme,
+            atr_at_entry=float(pos["atr_at_entry"]),
+            opened_at=pos["opened_at"],
+            ai_log_id=pos.get("ai_log_id"),
+            notes=f"{pos.get('notes', '')} [TP1✓ BE]",
+            broker_mode=pos_broker_mode,
+            exchange_order_id=pos.get("exchange_order_id", ""),
+            tp1_price=float(pos.get("tp1_price", 0.0) or 0.0),
+            tp1_hit=True,
+            initial_qty=float(pos.get("initial_qty") or pos["qty"]),
+            sl_order_id=new_sl_order_id,
+            tp_order_id=pos.get("tp_order_id", ""),
+            client_order_id=pos.get("client_order_id", ""),
+            side=pos_side,
+            leverage=pos_lev,
+            margin_used=remaining_margin,
+            liquidation_price=pos_liq,
+        )
+        trade_id = self.db.insert_trade(
+            symbol=sym,
+            side=pos_side,
+            qty=close_qty,
+            entry_price=entry_price,
+            exit_price=exit_price,
+            fee=entry_fee + exit_fee,
+            slippage_cost=exit_slip,
+            realized_pnl=realized_pnl,
+            realized_pnl_pct=realized_pnl_pct,
+            reason="PARTIAL_TP1",
+            opened_at=pos["opened_at"],
+            ai_log_id=pos.get("ai_log_id"),
+            broker_mode=broker_mode,
+            exchange_order_id=order_id,
+        )
+        self.notifier.notify_exit(
+            symbol=sym,
+            entry_price=entry_price,
+            exit_price=exit_price,
+            realized_pnl=realized_pnl,
+            realized_pnl_pct=realized_pnl_pct,
+            reason="PARTIAL_TP1_BREAKEVEN",
+            broker_mode=broker_mode,
+        )
+        return {
+            "trade_id": trade_id,
+            "symbol": sym,
+            "side": pos_side,
+            "qty": round(close_qty, 6),
+            "remaining_qty": round(float(pt.remaining_qty), 6),
+            "new_stop_loss": round(float(pt.new_stop_loss), 4),
+            "entry_price": round(entry_price, 4),
+            "exit_price": round(exit_price, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "realized_pnl_pct": round(realized_pnl_pct, 2),
+            "reason": "PARTIAL_TP1",
+            "broker_mode": broker_mode,
+        }
+
+    def _close_position_sync(
+        self,
+        pos: dict[str, Any],
+        raw_exit_price: float,
+        reason: str,
+        ai_log_id: int | None = None,
+        skip_broker_exec: bool = False,
+        external_order_id: str = "",
+    ) -> dict[str, Any]:
+        sym = pos["symbol"]
+        pos_side = str(pos.get("side", "LONG")).upper()
+        pos_lev = max(1, int(pos.get("leverage", 1) or 1))
+        qty = float(pos["qty"])
+        entry_price = float(pos["entry_price"])
+        expected_exit, expected_exit_fee, expected_slip = self.risk_manager.apply_exit_costs(
+            raw_exit_price, qty, side=pos_side
+        )
+
+        # Match the broker mode that opened this position when possible
+        pos_broker_mode = pos.get("broker_mode", "PAPER_LOCAL")
+        if (
+            not skip_broker_exec
+            and pos_broker_mode in ("EXCHANGE_TESTNET", "EXCHANGE_LIVE")
+            and self.broker.mode == pos_broker_mode
+        ):
+            fill = self.broker.execute_exit(
+                pos_side=pos_side,  # type: ignore[arg-type]
+                symbol=sym,
+                qty=qty,
+                raw_exit_price=raw_exit_price,
+                expected_exit=expected_exit,
+                expected_fee=expected_exit_fee,
+                expected_slippage=expected_slip,
+                sl_order_id=pos.get("sl_order_id", ""),
+                tp_order_id=pos.get("tp_order_id", ""),
+            )
+            exit_price = fill.fill_price
+            exit_fee = fill.fee
+            exit_slip = fill.slippage_cost
+            broker_mode = fill.broker_mode
+            order_id = fill.exchange_order_id
+        else:
+            exit_price = raw_exit_price if skip_broker_exec else expected_exit
+            exit_fee = expected_exit_fee
+            exit_slip = 0.0 if skip_broker_exec else expected_slip
+            broker_mode = pos_broker_mode if skip_broker_exec else "PAPER_LOCAL"
+            order_id = external_order_id or ""
+
+        margin_used = float(pos.get("margin_used", 0.0) or 0.0)
+        if margin_used <= 0.0:
+            margin_used = (qty * entry_price) / pos_lev
+        entry_fee = qty * entry_price * self.risk_manager.params.fee_rate
+        realized_pnl, realized_pnl_pct = self.risk_manager.compute_pnl(
+            side=pos_side,
+            entry_price=entry_price,
+            exit_price=exit_price,
+            qty=qty,
+            entry_fee=entry_fee,
+            exit_fee=exit_fee,
+            margin_used=margin_used,
+        )
+
+        state = self.db.get_account_state()
+        new_cash = state["cash"] + margin_used + entry_fee + realized_pnl
+        self.db.delete_position(sym)
+        self.db.update_account_state(cash=new_cash)
+        self._record_trade_outcome_streak(realized_pnl)
+
+        trade_id = self.db.insert_trade(
+            symbol=sym,
+            side=pos_side,
+            qty=qty,
+            entry_price=entry_price,
+            exit_price=exit_price,
+            fee=entry_fee + exit_fee,
+            slippage_cost=exit_slip,
+            realized_pnl=realized_pnl,
+            realized_pnl_pct=realized_pnl_pct,
+            reason=reason,
+            opened_at=pos["opened_at"],
+            ai_log_id=ai_log_id or pos.get("ai_log_id"),
+            broker_mode=broker_mode,
+            exchange_order_id=order_id,
+        )
+        self.notifier.notify_exit(
+            symbol=sym,
+            entry_price=entry_price,
+            exit_price=exit_price,
+            realized_pnl=realized_pnl,
+            realized_pnl_pct=realized_pnl_pct,
+            reason=reason,
+            broker_mode=broker_mode,
+        )
+        return {
+            "trade_id": trade_id,
+            "symbol": sym,
+            "side": pos_side,
+            "qty": round(qty, 6),
+            "entry_price": round(entry_price, 4),
+            "exit_price": round(exit_price, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "realized_pnl_pct": round(realized_pnl_pct, 2),
+            "reason": reason,
+            "broker_mode": broker_mode,
+            "exchange_order_id": order_id,
+        }
+
+    @staticmethod
+    def _position_margin_and_upnl(pos: dict[str, Any], mark_price: float) -> tuple[float, float]:
+        qty = float(pos["qty"])
+        entry = float(pos["entry_price"])
+        side = str(pos.get("side", "LONG")).upper()
+        lev = max(1, int(pos.get("leverage", 1) or 1))
+        margin = float(pos.get("margin_used", 0.0) or 0.0)
+        if margin <= 0.0:
+            margin = (qty * entry) / lev
+        upnl = ((entry - mark_price) * qty) if side == "SHORT" else ((mark_price - entry) * qty)
+        return margin, upnl
+
+    def _compute_equity(self, cash: float, positions: list[dict[str, Any]]) -> float:
+        pos_val = sum(
+            sum(self._position_margin_and_upnl(p, self.last_prices.get(p["symbol"], p["entry_price"])))
+            for p in positions
+        )
+        return float(cash) + float(pos_val)
+
+    def get_portfolio_summary(self, refresh_prices: bool = False) -> dict[str, Any]:
+        """Build complete portfolio status & v5 telemetry payload for the dashboard."""
+        state = self.db.get_account_state()
+        positions = self.db.get_positions()
+        trades = self.db.get_trades(limit=500)
+
+        enriched_positions: list[dict[str, Any]] = []
+        positions_value = 0.0
+        unrealized_pnl_total = 0.0
+
+        for pos in positions:
+            sym = pos["symbol"]
+            if refresh_prices or sym not in self.last_prices:
+                try:
+                    self.last_prices[sym] = self.market_data.fetch_ticker_price(sym)
+                except Exception:  # noqa: BLE001
+                    self.last_prices.setdefault(sym, pos["entry_price"])
+            mark = self.last_prices.get(sym, pos["entry_price"])
+            margin, upnl = self._position_margin_and_upnl(pos, mark)
+            val = margin + upnl
+            upnl_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
+            positions_value += val
+            unrealized_pnl_total += upnl
+            enriched_positions.append(
+                {
+                    **pos,
+                    "side": str(pos.get("side", "LONG")).upper(),
+                    "leverage": max(1, int(pos.get("leverage", 1) or 1)),
+                    "mark_price": round(mark, 4),
+                    "market_value": round(val, 2),
+                    "unrealized_pnl": round(upnl, 2),
+                    "unrealized_pnl_pct": round(upnl_pct, 2),
+                }
+            )
+
+        equity = state["cash"] + positions_value
+        peak_equity = max(state["peak_equity"], equity)
+        initial = state["initial_capital"]
+        total_pnl = equity - initial
+        total_pnl_pct = (total_pnl / initial * 100.0) if initial > 0 else 0.0
+        daily_pnl = equity - state["day_start_equity"]
+        daily_pnl_pct = (daily_pnl / state["day_start_equity"] * 100.0) if state["day_start_equity"] > 0 else 0.0
+        drawdown_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
+
+        wins = [t for t in trades if t["realized_pnl"] > 0]
+        losses = [t for t in trades if t["realized_pnl"] <= 0]
+        win_rate = (len(wins) / len(trades) * 100.0) if trades else 0.0
+        realized_pnl_total = sum(t["realized_pnl"] for t in trades)
+        gross_profit = sum(t["realized_pnl"] for t in wins)
+        gross_loss = abs(sum(t["realized_pnl"] for t in losses))
+        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 0.0)
+
+        breaker_ok, breaker_msg = self.risk_manager.check_circuit_breakers(
+            equity=equity,
+            peak_equity=peak_equity,
+            day_start_equity=state["day_start_equity"],
+            kill_switch=state["kill_switch"],
+        )
+        cool_ok, cool_msg = self._check_loss_cooldown(state)
+        if breaker_ok and not cool_ok:
+            breaker_ok = False
+            breaker_msg = cool_msg
+        elif breaker_ok and self.stale_data_symbols:
+            breaker_ok = False
+            breaker_msg = f"Data pasar usang pada: {', '.join(self.stale_data_symbols)}."
+
+        mode_label = (
+            "PAPER_TRADING"
+            if self.broker.mode == "PAPER_LOCAL"
+            else f"LIVE ({self.broker.live_exchange.upper()})"
+            if self.broker.mode == "EXCHANGE_LIVE"
+            else f"TESTNET ({self.broker.testnet_exchange.upper()})"
+        )
+
+        return {
+            "mode": mode_label,
+            "execution_mode": self.broker.mode,
+            "market_type": self.config.market_type,
+            "enable_short_selling": self.config.enable_short_selling,
+            "futures_leverage": self.config.futures_leverage,
+            "labeling_mode": self.config.labeling_mode,
+            "enable_alpha_features": self.config.enable_alpha_features,
+            "enable_prob_calibration": self.config.enable_prob_calibration,
+            "testnet_exchange": self.broker.testnet_exchange,
+            "testnet_configured": self.broker.has_testnet_credentials,
+            "live_trading_armed": self.broker.live_trading_armed,
+            "live_exchange": self.broker.live_exchange,
+            "live_configured": self.broker.has_live_credentials,
+            "order_type": self.broker.order_type,
+            "exchange_native_sl_tp": self.broker.enable_exchange_native_sl_tp,
+            "ws_feed_connected": self.ws_stream.connected,
+            "ws_feed_provider": self.ws_stream.active_provider,
+            "user_ws_stream": self.user_ws_stream.status_dict(),
+            "consecutive_losses": int(state.get("consecutive_losses", 0)),
+            "loss_cooldown_until": str(state.get("loss_cooldown_until") or ""),
+            "stale_data_symbols": list(self.stale_data_symbols),
+            "last_reconciliation": self.last_reconciliation,
+            "bot_running": state["bot_running"],
+            "kill_switch": state["kill_switch"],
+            "circuit_breaker_ok": breaker_ok,
+            "circuit_breaker_message": breaker_msg,
+            "gemini_live": self.gemini_validator.is_live_enabled,
+            "gemini_model": self.gemini_validator.model_name,
+            "ensemble_xgb_enabled": self.config.enable_ensemble_xgb,
+            "regime_switching_enabled": self.config.enable_regime_switching,
+            "derivatives_enabled": self.config.enable_derivatives_features,
+            "auto_retrain_enabled": self.config.auto_retrain_enabled,
+            "enable_auto_scanner": self.config.enable_auto_scanner,
+            "enable_correlation_guard": self.config.enable_correlation_guard,
+            "telegram_enabled": self.notifier.telegram_enabled,
+            "telegram_bot_running": self.telegram_bot.running,
+            "discord_enabled": self.notifier.discord_enabled,
+            "exchange": self.config.exchange_id,
+            "timeframe": self.config.timeframe,
+            "poll_interval_seconds": int(self.config.poll_interval_seconds),
+            "watchlist": self.config.watchlist_symbols,
+            "initial_capital": round(initial, 2),
+            "cash": round(state["cash"], 2),
+            "positions_value": round(positions_value, 2),
+            "equity": round(equity, 2),
+            "peak_equity": round(peak_equity, 2),
+            "total_pnl": round(total_pnl, 2),
+            "total_pnl_pct": round(total_pnl_pct, 2),
+            "daily_pnl": round(daily_pnl, 2),
+            "daily_pnl_pct": round(daily_pnl_pct, 2),
+            "unrealized_pnl": round(unrealized_pnl_total, 2),
+            "realized_pnl": round(realized_pnl_total, 2),
+            "drawdown_pct": round(drawdown_pct, 2),
+            "open_positions_count": len(enriched_positions),
+            "total_trades": len(trades),
+            "win_rate_pct": round(win_rate, 2),
+            "profit_factor": round(profit_factor, 3),
+            "positions": enriched_positions,
+            "latest_scans": list(self.latest_scans.values()),
+            "latest_derivatives": self.latest_derivatives,
+            "last_cycle_at": self.last_cycle_at,
+            "last_error": self.last_error,
+        }
+
+    async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._on_update is not None:
+            try:
+                await self._on_update({"type": event_type, "data": payload})
+            except Exception:  # noqa: BLE001
+                logger.debug("WebSocket broadcast callback failed", exc_info=True)

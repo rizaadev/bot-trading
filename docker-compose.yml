@@ -1,0 +1,25 @@
+services:
+  octaviq:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: octaviq-terminal
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - BOT_HOST=0.0.0.0
+      - BOT_PORT=8000
+      - BOT_LOG_JSON=true
+    ports:
+      # Bind localhost by default; expose publicly only via HTTPS reverse proxy (Caddy/Nginx)
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./.env:/app/.env
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 15s

@@ -1,0 +1,567 @@
+"""Event-driven walk-forward backtester with next-bar execution, regime switching, and fees/slippage."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from bot.ml.model import SignalModelManager
+from bot.ml.regime import blend_signal_with_regime, summarize_regime_distribution
+from bot.risk.risk_manager import RiskManager, RiskParams
+
+BARS_PER_YEAR: dict[str, float] = {
+    "1m": 525_600.0,
+    "5m": 105_120.0,
+    "15m": 35_040.0,
+    "30m": 17_520.0,
+    "1h": 8_760.0,
+    "2h": 4_380.0,
+    "4h": 2_190.0,
+    "1d": 365.0,
+}
+
+
+@dataclass
+class BacktestReport:
+    symbol: str
+    timeframe: str
+    initial_capital: float
+    final_equity: float
+    total_return_pct: float
+    buy_and_hold_return_pct: float
+    sharpe_ratio: float
+    sortino_ratio: float
+    max_drawdown_pct: float
+    win_rate_pct: float
+    profit_factor: float
+    total_trades: int
+    avg_win_pct: float
+    avg_loss_pct: float
+    total_fees: float
+    oos_bars: int
+    regime_switching_enabled: bool = False
+    regime_breakdown: dict[str, int] = field(default_factory=dict)
+    model_metrics: dict[str, Any] = field(default_factory=dict)
+    top_features: list[dict[str, Any]] = field(default_factory=list)
+    monte_carlo: dict[str, Any] = field(default_factory=dict)
+    equity_curve: list[dict[str, Any]] = field(default_factory=list)
+    trades: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "timeframe": self.timeframe,
+            "initial_capital": round(self.initial_capital, 2),
+            "final_equity": round(self.final_equity, 2),
+            "total_return_pct": round(self.total_return_pct, 2),
+            "buy_and_hold_return_pct": round(self.buy_and_hold_return_pct, 2),
+            "sharpe_ratio": round(self.sharpe_ratio, 3),
+            "sortino_ratio": round(self.sortino_ratio, 3),
+            "max_drawdown_pct": round(self.max_drawdown_pct, 2),
+            "win_rate_pct": round(self.win_rate_pct, 2),
+            "profit_factor": round(self.profit_factor, 3),
+            "total_trades": self.total_trades,
+            "avg_win_pct": round(self.avg_win_pct, 2),
+            "avg_loss_pct": round(self.avg_loss_pct, 2),
+            "total_fees": round(self.total_fees, 2),
+            "oos_bars": self.oos_bars,
+            "regime_switching_enabled": self.regime_switching_enabled,
+            "regime_breakdown": self.regime_breakdown,
+            "model_metrics": self.model_metrics,
+            "top_features": self.top_features,
+            "monte_carlo": self.monte_carlo,
+            "equity_curve": self.equity_curve,
+            "trades": self.trades,
+        }
+
+
+def _ms_to_iso(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _ms_to_date(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def simulate_oos_backtest(
+    symbol: str,
+    timeframe: str,
+    featured_df: pd.DataFrame,
+    oos_probabilities: pd.Series,
+    initial_capital: float = 10000.0,
+    buy_prob_threshold: float = 0.56,
+    sell_prob_threshold: float = 0.42,
+    risk_params: RiskParams | None = None,
+    model_metrics: dict[str, Any] | None = None,
+    top_features: list[dict[str, Any]] | None = None,
+    enable_regime_switching: bool = False,
+    allow_short: bool = False,
+) -> BacktestReport:
+    """Run an anti-lookahead bar-by-bar backtest over strictly out-of-sample probabilities."""
+    risk = RiskManager(risk_params or RiskParams())
+    valid_mask = oos_probabilities.notna()
+    if valid_mask.sum() < 10:
+        raise ValueError("Jumlah bar Out-Of-Sample terlalu sedikit untuk backtest.")
+
+    start_pos = int(np.flatnonzero(valid_mask.to_numpy())[0])
+    sim_df = featured_df.iloc[start_pos:].reset_index(drop=True)
+    probs = oos_probabilities.iloc[start_pos:].reset_index(drop=True)
+
+    cash = float(initial_capital)
+    peak_equity = float(initial_capital)
+    day_start_equity = float(initial_capital)
+    current_day = _ms_to_date(int(sim_df.loc[0, "timestamp"]))
+    first_close = float(sim_df.loc[0, "close"])
+
+    position: dict[str, Any] | None = None
+    pending_action: str | None = None
+    pending_atr: float = 0.0
+    pending_size_mult: float = 1.0
+    pending_regime: str = "SIDEWAYS"
+
+    trades: list[dict[str, Any]] = []
+    equity_curve: list[dict[str, Any]] = []
+    total_fees = 0.0
+    max_dd = 0.0
+
+    def _record_full_close(pos: dict[str, Any], raw_px: float, reason: str, ts_ms: int) -> None:
+        nonlocal cash, total_fees
+        pos_side = pos.get("side", "LONG")
+        exit_price, exit_fee, _ = risk.apply_exit_costs(raw_px, pos["qty"], side=pos_side)
+        total_fees += exit_fee
+        margin_used = float(pos.get("margin_used") or (pos["qty"] * pos["entry_price"] / max(1, pos.get("leverage", 1))))
+        net_pnl, pnl_pct = risk.compute_pnl(
+            side=pos_side,
+            entry_price=pos["entry_price"],
+            exit_price=exit_price,
+            qty=pos["qty"],
+            entry_fee=pos["entry_fee"],
+            exit_fee=exit_fee,
+            margin_used=margin_used,
+        )
+        # Isolated-margin protection: loss cannot exceed posted margin_used (floor returned cash at 0)
+        is_isolated_futures = risk.params.market_type == "futures" and max(1, int(pos.get("leverage", 1))) >= 1
+        returned = margin_used + pos["entry_fee"] + net_pnl
+        if is_isolated_futures and returned < 0.0:
+            net_pnl = -(margin_used + pos["entry_fee"])
+            pnl_pct = -100.0
+            returned = 0.0
+        cash = max(0.0, cash + returned)
+        trades.append(
+            {
+                "symbol": symbol,
+                "side": pos_side,
+                "qty": round(pos["qty"], 6),
+                "entry_price": round(pos["entry_price"], 4),
+                "exit_price": round(exit_price, 4),
+                "fee": round(pos["entry_fee"] + exit_fee, 4),
+                "realized_pnl": round(net_pnl, 2),
+                "realized_pnl_pct": round(pnl_pct, 2),
+                "reason": reason,
+                "regime": pos.get("regime", "SIDEWAYS"),
+                "opened_at": pos["opened_at"],
+                "closed_at": _ms_to_iso(ts_ms),
+                "entry_time": pos["entry_time"],
+                "exit_time": ts_ms // 1000,
+            }
+        )
+
+    n_bars = len(sim_df)
+    prev_ts_ms: int | None = None
+    for i in range(n_bars):
+        row = sim_df.iloc[i]
+        ts_ms = int(row["timestamp"])
+        bar_open = float(row["open"])
+        bar_high = float(row["high"])
+        bar_low = float(row["low"])
+        bar_close = float(row["close"])
+        bar_atr = (
+            float(row["atr_14"]) if "atr_14" in row and pd.notna(row["atr_14"]) else bar_close * 0.015
+        )
+
+        bar_day = _ms_to_date(ts_ms)
+        if bar_day != current_day:
+            current_day = bar_day
+            if position:
+                m_used = float(position["margin_used"])
+                u_open = (
+                    (position["entry_price"] - bar_open) * position["qty"]
+                    if position["side"] == "SHORT"
+                    else (bar_open - position["entry_price"]) * position["qty"]
+                )
+                day_start_equity = cash + m_used + u_open
+            else:
+                day_start_equity = cash
+
+        # 1. Execute pending signal at THIS bar's OPEN (strict anti-lookahead)
+        if pending_action == "BUY" and position is None:
+            plan = risk.plan_long_entry(
+                symbol=symbol,
+                market_price=bar_open,
+                atr=pending_atr or bar_atr,
+                cash=cash,
+                equity=cash,
+                peak_equity=peak_equity,
+                day_start_equity=day_start_equity,
+                open_positions_count=0,
+                kill_switch=False,
+                ai_size_multiplier=pending_size_mult,
+            )
+            if plan.approved:
+                cash -= plan.margin_required + plan.fee
+                total_fees += plan.fee
+                position = {
+                    "side": "LONG",
+                    "leverage": plan.leverage,
+                    "margin_used": plan.margin_required,
+                    "liquidation_price": plan.liquidation_price,
+                    "qty": plan.qty,
+                    "entry_price": plan.entry_price,
+                    "entry_fee": plan.fee,
+                    "stop_loss": plan.stop_loss,
+                    "tp1_price": plan.tp1_price,
+                    "tp1_hit": False,
+                    "take_profit": plan.take_profit,
+                    "highest_price": bar_open,
+                    "atr": pending_atr or bar_atr,
+                    "opened_at": _ms_to_iso(ts_ms),
+                    "entry_time": ts_ms // 1000,
+                    "regime": pending_regime,
+                }
+        elif pending_action == "SHORT" and allow_short and position is None:
+            plan = risk.plan_short_entry(
+                symbol=symbol,
+                market_price=bar_open,
+                atr=pending_atr or bar_atr,
+                cash=cash,
+                equity=cash,
+                peak_equity=peak_equity,
+                day_start_equity=day_start_equity,
+                open_positions_count=0,
+                kill_switch=False,
+                ai_size_multiplier=pending_size_mult,
+            )
+            if plan.approved:
+                cash -= plan.margin_required + plan.fee
+                total_fees += plan.fee
+                position = {
+                    "side": "SHORT",
+                    "leverage": plan.leverage,
+                    "margin_used": plan.margin_required,
+                    "liquidation_price": plan.liquidation_price,
+                    "qty": plan.qty,
+                    "entry_price": plan.entry_price,
+                    "entry_fee": plan.fee,
+                    "stop_loss": plan.stop_loss,
+                    "tp1_price": plan.tp1_price,
+                    "tp1_hit": False,
+                    "take_profit": plan.take_profit,
+                    "highest_price": bar_open,  # stores lowest favorable price for SHORT
+                    "atr": pending_atr or bar_atr,
+                    "opened_at": _ms_to_iso(ts_ms),
+                    "entry_time": ts_ms // 1000,
+                    "regime": pending_regime,
+                }
+        elif pending_action == "SELL" and position is not None and position["side"] == "LONG":
+            _record_full_close(position, bar_open, "ML_SELL_SIGNAL", ts_ms)
+            position = None
+        elif pending_action == "BUY_COVER" and position is not None and position["side"] == "SHORT":
+            _record_full_close(position, bar_open, "ML_BUY_EXIT", ts_ms)
+            position = None
+
+        pending_action = None
+        pending_atr = 0.0
+        pending_size_mult = 1.0
+
+        # 2. Intra-bar conservative Liquidation -> SL -> Partial TP1 -> TP2 check & trailing stop update
+        if position is not None:
+            pos_side = position["side"]
+            liq_px = float(position.get("liquidation_price") or 0.0)
+            hit_liq = (
+                liq_px > 0.0
+                and risk.params.market_type == "futures"
+                and ((bar_high >= liq_px) if pos_side == "SHORT" else (bar_low <= liq_px))
+            )
+            hit_sl = (bar_high >= position["stop_loss"]) if pos_side == "SHORT" else (bar_low <= position["stop_loss"])
+            if hit_liq:
+                _record_full_close(position, liq_px, "LIQUIDATION", ts_ms)
+                position = None
+            elif hit_sl:
+                if pos_side == "SHORT":
+                    raw_exit = max(bar_open, position["stop_loss"]) if bar_open > position["stop_loss"] else position["stop_loss"]
+                else:
+                    raw_exit = min(bar_open, position["stop_loss"]) if bar_open < position["stop_loss"] else position["stop_loss"]
+                _record_full_close(position, raw_exit, "STOP_LOSS", ts_ms)
+                position = None
+            else:
+                tp1_triggered_now = False
+                if not position["tp1_hit"]:
+                    pt = risk.evaluate_partial_tp1(
+                        entry_price=position["entry_price"],
+                        current_stop_loss=position["stop_loss"],
+                        tp1_price=position["tp1_price"],
+                        tp1_hit=position["tp1_hit"],
+                        qty=position["qty"],
+                        bar_high=bar_high,
+                        side=pos_side,
+                        bar_low=bar_low,
+                    )
+                    if pt.triggered:
+                        tp1_triggered_now = True
+                        frac = pt.close_qty / max(position["qty"], 1e-12)
+                        part_entry_fee = position["entry_fee"] * frac
+                        part_margin = position["margin_used"] * frac
+                        exit_price, exit_fee, _ = risk.apply_exit_costs(pt.raw_exit_price, pt.close_qty, side=pos_side)
+                        total_fees += exit_fee
+                        net_pnl, pnl_pct = risk.compute_pnl(
+                            side=pos_side,
+                            entry_price=position["entry_price"],
+                            exit_price=exit_price,
+                            qty=pt.close_qty,
+                            entry_fee=part_entry_fee,
+                            exit_fee=exit_fee,
+                            margin_used=part_margin,
+                        )
+                        cash += part_margin + part_entry_fee + net_pnl
+                        trades.append(
+                            {
+                                "symbol": symbol,
+                                "side": pos_side,
+                                "qty": round(pt.close_qty, 6),
+                                "entry_price": round(position["entry_price"], 4),
+                                "exit_price": round(exit_price, 4),
+                                "fee": round(part_entry_fee + exit_fee, 4),
+                                "realized_pnl": round(net_pnl, 2),
+                                "realized_pnl_pct": round(pnl_pct, 2),
+                                "reason": "PARTIAL_TP1",
+                                "regime": position.get("regime", "SIDEWAYS"),
+                                "opened_at": position["opened_at"],
+                                "closed_at": _ms_to_iso(ts_ms),
+                                "entry_time": position["entry_time"],
+                                "exit_time": ts_ms // 1000,
+                            }
+                        )
+                        position["qty"] = pt.remaining_qty
+                        position["entry_fee"] -= part_entry_fee
+                        position["margin_used"] -= part_margin
+                        position["tp1_hit"] = True
+                        position["stop_loss"] = pt.new_stop_loss
+
+                hit_tp2 = (bar_low <= position["take_profit"]) if pos_side == "SHORT" else (bar_high >= position["take_profit"])
+                if hit_tp2:
+                    if pos_side == "SHORT":
+                        raw_exit = min(bar_open, position["take_profit"]) if bar_open < position["take_profit"] else position["take_profit"]
+                    else:
+                        raw_exit = max(bar_open, position["take_profit"]) if bar_open > position["take_profit"] else position["take_profit"]
+                    _record_full_close(position, raw_exit, "TAKE_PROFIT", ts_ms)
+                    position = None
+                elif tp1_triggered_now and (
+                    (pos_side == "SHORT" and bar_close >= position["stop_loss"])
+                    or (pos_side != "SHORT" and bar_close <= position["stop_loss"])
+                ):
+                    _record_full_close(position, position["stop_loss"], "STOP_LOSS_BE", ts_ms)
+                    position = None
+                else:
+                    new_sl, new_ext = risk.update_trailing_stop(
+                        entry_price=position["entry_price"],
+                        current_stop_loss=position["stop_loss"],
+                        highest_price=position["highest_price"],
+                        current_high=bar_high,
+                        atr=bar_atr,
+                        side=pos_side,
+                        current_low=bar_low,
+                    )
+                    position["stop_loss"] = new_sl
+                    position["highest_price"] = new_ext
+
+        # 8h UTC boundary-exact funding rate cashflow for Futures simulation (safe against NaN & multi-bar granularity)
+        if position is not None and (risk.params.market_type == "futures" or allow_short) and "funding_rate" in row and prev_ts_ms is not None:
+            crossed_slots = (ts_ms // 28_800_000) - (prev_ts_ms // 28_800_000)
+            if crossed_slots > 0:
+                fr_raw = row["funding_rate"]
+                fr = float(fr_raw) if pd.notna(fr_raw) and np.isfinite(float(fr_raw)) else 0.0
+                if fr != 0.0:
+                    notional_mtm = position["qty"] * bar_close
+                    delta_cash = ((-notional_mtm * fr) if position["side"] == "LONG" else (notional_mtm * fr)) * crossed_slots
+                    cash = max(0.0, cash + delta_cash)
+        prev_ts_ms = ts_ms
+
+        # 3. Close any leftover open position on final bar
+        if i == n_bars - 1 and position is not None:
+            _record_full_close(position, bar_close, "END_OF_BACKTEST", ts_ms)
+            position = None
+
+        # 4. Mark-to-market equity & drawdown
+        if position is not None:
+            u_pnl = (
+                (position["entry_price"] - bar_close) * position["qty"]
+                if position["side"] == "SHORT"
+                else (bar_close - position["entry_price"]) * position["qty"]
+            )
+            equity = cash + position["margin_used"] + u_pnl
+        else:
+            equity = cash
+        peak_equity = max(peak_equity, equity)
+        dd_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
+        max_dd = max(max_dd, dd_pct)
+        benchmark = initial_capital * (bar_close / first_close) if first_close > 0 else initial_capital
+
+        equity_curve.append(
+            {
+                "time": ts_ms // 1000,
+                "timestamp": _ms_to_iso(ts_ms),
+                "equity": round(equity, 2),
+                "benchmark": round(benchmark, 2),
+                "drawdown_pct": round(dd_pct, 2),
+            }
+        )
+
+        # 5. Evaluate signal at bar i close for execution at bar i+1 open
+        p_up = probs.iloc[i]
+        if i < n_bars - 1 and pd.notna(p_up):
+            if enable_regime_switching:
+                reg = blend_signal_with_regime(
+                    ml_prob=float(p_up),
+                    row=row.to_dict(),
+                    base_buy_threshold=buy_prob_threshold,
+                    base_sell_threshold=sell_prob_threshold,
+                    enable_regime_switching=True,
+                )
+                sig = reg.signal
+                size_mult = reg.regime_size_factor
+                reg_label = reg.regime
+            else:
+                sig = (
+                    "BUY"
+                    if float(p_up) >= buy_prob_threshold
+                    else ("SELL" if float(p_up) <= sell_prob_threshold else "HOLD")
+                )
+                size_mult = 1.0
+                reg_label = "ENSEMBLE_ONLY"
+
+            if position is None:
+                if sig == "BUY":
+                    pending_action = "BUY"
+                    pending_atr = bar_atr
+                    pending_size_mult = size_mult
+                    pending_regime = reg_label
+                elif sig == "SELL" and allow_short:
+                    pending_action = "SHORT"
+                    pending_atr = bar_atr
+                    pending_size_mult = size_mult
+                    pending_regime = reg_label
+            elif position["side"] == "LONG" and sig == "SELL":
+                pending_action = "SELL"
+            elif position["side"] == "SHORT" and sig == "BUY":
+                pending_action = "BUY_COVER"
+
+    # Quantitative performance summary
+    final_equity = equity_curve[-1]["equity"] if equity_curve else initial_capital
+    total_return_pct = (final_equity / initial_capital - 1.0) * 100.0
+    final_close = float(sim_df.iloc[-1]["close"])
+    bh_return_pct = (final_close / first_close - 1.0) * 100.0 if first_close > 0 else 0.0
+
+    eq_arr = np.array([pt["equity"] for pt in equity_curve], dtype=float)
+    bar_returns = np.diff(eq_arr) / np.maximum(eq_arr[:-1], 1e-9) if len(eq_arr) > 2 else np.array([])
+    ann_factor = BARS_PER_YEAR.get(timeframe, 8_760.0)
+
+    sharpe = 0.0
+    sortino = 0.0
+    if len(bar_returns) > 2:
+        std = float(np.std(bar_returns, ddof=1))
+        if std > 1e-12:
+            sharpe = float(np.mean(bar_returns) / std * np.sqrt(ann_factor))
+        downside_diff = np.minimum(bar_returns, 0.0)
+        d_std = float(np.sqrt(np.mean(downside_diff ** 2)))
+        if d_std > 1e-12:
+            sortino = float(np.mean(bar_returns) / d_std * np.sqrt(ann_factor))
+
+    wins = [t for t in trades if t["realized_pnl"] > 0]
+    losses = [t for t in trades if t["realized_pnl"] <= 0]
+    win_rate_pct = (len(wins) / len(trades) * 100.0) if trades else 0.0
+    gross_profit = sum(t["realized_pnl"] for t in wins)
+    gross_loss = abs(sum(t["realized_pnl"] for t in losses))
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (99.99 if gross_profit > 0 else 0.0)
+    avg_win_pct = float(np.mean([t["realized_pnl_pct"] for t in wins])) if wins else 0.0
+    avg_loss_pct = float(np.mean([t["realized_pnl_pct"] for t in losses])) if losses else 0.0
+    regime_dist = summarize_regime_distribution(sim_df) if "adx_14_raw" in sim_df.columns else {}
+    from bot.engine.quant_lab import run_monte_carlo_simulation
+
+    monte_carlo = run_monte_carlo_simulation(trades, initial_capital=initial_capital)
+
+    return BacktestReport(
+        symbol=symbol.upper(),
+        timeframe=timeframe,
+        initial_capital=initial_capital,
+        final_equity=final_equity,
+        total_return_pct=total_return_pct,
+        buy_and_hold_return_pct=bh_return_pct,
+        sharpe_ratio=sharpe,
+        sortino_ratio=sortino,
+        max_drawdown_pct=max_dd,
+        win_rate_pct=win_rate_pct,
+        profit_factor=profit_factor,
+        total_trades=len(trades),
+        avg_win_pct=avg_win_pct,
+        avg_loss_pct=avg_loss_pct,
+        total_fees=total_fees,
+        oos_bars=n_bars,
+        regime_switching_enabled=enable_regime_switching,
+        regime_breakdown=regime_dist,
+        model_metrics=model_metrics or {},
+        top_features=top_features or [],
+        monte_carlo=monte_carlo,
+        equity_curve=equity_curve,
+        trades=trades,
+    )
+
+
+def run_walk_forward_backtest(
+    model_manager: SignalModelManager,
+    symbol: str,
+    timeframe: str,
+    ohlcv_df: pd.DataFrame,
+    initial_capital: float = 10000.0,
+    buy_prob_threshold: float | None = None,
+    sell_prob_threshold: float | None = None,
+    risk_params: RiskParams | None = None,
+    n_splits: int = 5,
+    save_model: bool = False,
+    enable_regime_switching: bool | None = None,
+    allow_short: bool = False,
+) -> BacktestReport:
+    """Train walk-forward LightGBM+XGBoost ensemble and backtest on strict OOS predictions."""
+    wf = model_manager.train_walk_forward(
+        symbol=symbol,
+        timeframe=timeframe,
+        ohlcv_df=ohlcv_df,
+        n_splits=n_splits,
+        save=save_model,
+    )
+    use_regime = (
+        model_manager.enable_regime_switching
+        if enable_regime_switching is None
+        else bool(enable_regime_switching)
+    )
+    return simulate_oos_backtest(
+        symbol=symbol,
+        timeframe=timeframe,
+        featured_df=wf.featured_df,
+        oos_probabilities=wf.oos_probabilities,
+        initial_capital=initial_capital,
+        buy_prob_threshold=(
+            buy_prob_threshold if buy_prob_threshold is not None else model_manager.buy_prob_threshold
+        ),
+        sell_prob_threshold=(
+            sell_prob_threshold if sell_prob_threshold is not None else model_manager.sell_prob_threshold
+        ),
+        risk_params=risk_params,
+        model_metrics=wf.metrics,
+        top_features=wf.top_features,
+        enable_regime_switching=use_regime,
+        allow_short=allow_short,
+    )

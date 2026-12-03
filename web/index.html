@@ -1,0 +1,1430 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Octaviq — Precision Crypto Quant Terminal</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23E5A93C' stroke-width='2'%3E%3Cpolygon points='8.5 4 15.5 4 20 8.5 20 15.5 15.5 20 8.5 20 4 15.5 4 8.5'/%3E%3Ccircle cx='12' cy='12' r='2.2'/%3E%3Cline x1='2' y1='7' x2='5.5' y2='9.5'/%3E%3Cline x1='22' y1='7' x2='18.5' y2='9.5'/%3E%3Cline x1='2' y1='17' x2='5.5' y2='14.5'/%3E%3Cline x1='22' y1='17' x2='18.5' y2='14.5'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=7.1" />
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <!-- ==================== OPERATOR AUTHENTICATION GATE ==================== -->
+  <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <div class="auth-panel">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
+            <polygon points="8.5 4 15.5 4 20 8.5 20 15.5 15.5 20 8.5 20 4 15.5 4 8.5"/>
+            <circle cx="12" cy="12" r="2.2"/>
+            <line x1="2" y1="7" x2="5.5" y2="9.5"/><line x1="22" y1="7" x2="18.5" y2="9.5"/>
+            <line x1="2" y1="17" x2="5.5" y2="14.5"/><line x1="22" y1="17" x2="18.5" y2="14.5"/>
+          </svg>
+        </div>
+        <div class="brand-copy" style="flex:1;">
+          <div class="brand-row">
+            <span class="brand-name">OCTAVIQ</span>
+            <span class="ver-tag mono">v7.1</span>
+          </div>
+          <div class="brand-sub mono">Octaviq Quant Terminal · Production Console</div>
+        </div>
+        <span class="stamp stamp-warn">LOCKED</span>
+      </div>
+
+      <div class="pane-head">
+        <h1 id="authTitle" class="pane-title mono">00 // OPERATOR AUTHENTICATION</h1>
+        <span class="stamp stamp-muted">PBKDF2-SHA256</span>
+      </div>
+
+      <form id="loginForm" class="auth-form">
+        <label>
+          <span>OPERATOR USERNAME</span>
+          <input id="loginUsername" type="text" class="text-input mono" autocomplete="username" required placeholder="Masukkan username operator" />
+        </label>
+        <label>
+          <span>PASSWORD</span>
+          <input id="loginPassword" type="password" class="text-input mono" autocomplete="current-password" required placeholder="••••••••••••" />
+        </label>
+        <div id="loginError" class="auth-error mono hidden"></div>
+        <button id="btnLoginSubmit" class="btn btn-primary full-width" type="submit">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><rect x="3" y="11" width="18" height="11"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Authenticate &amp; Open Terminal</span>
+        </button>
+      </form>
+
+      <div class="auth-foot mono">
+        <span>HTTPONLY SESSION</span>
+        <span>·</span>
+        <span>BRUTE-FORCE GUARD</span>
+        <span>·</span>
+        <span>WS TOKEN AUTH</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="terminalShell" class="terminal-shell">
+    <!-- ==================== LEFT ARCHITECTURAL RAIL ==================== -->
+    <aside class="sidebar" aria-label="Navigasi Terminal">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
+            <polygon points="8.5 4 15.5 4 20 8.5 20 15.5 15.5 20 8.5 20 4 15.5 4 8.5"/>
+            <circle cx="12" cy="12" r="2.2"/>
+            <line x1="2" y1="7" x2="5.5" y2="9.5"/><line x1="22" y1="7" x2="18.5" y2="9.5"/>
+            <line x1="2" y1="17" x2="5.5" y2="14.5"/><line x1="22" y1="17" x2="18.5" y2="14.5"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-row">
+            <span class="brand-name">OCTAVIQ</span>
+            <span class="ver-tag mono">v7.1</span>
+          </div>
+          <div class="brand-sub mono">Octaviq Quant Terminal</div>
+        </div>
+      </div>
+
+      <div class="nav-scroll">
+        <div class="nav-block">
+          <div class="rail-label mono">01 // WORKSPACES</div>
+          <nav class="nav-list" role="tablist">
+            <button class="tab-btn active" data-tab="live" data-code="01" data-title="Live Execution Terminal" data-sub="Real-time market telemetry, ensemble signals &amp; Gemini 4 validation" role="tab">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span>Live Terminal</span>
+              <kbd class="mono">1</kbd>
+            </button>
+            <button class="tab-btn" data-tab="backtest" data-code="02" data-title="Quant Research Lab" data-sub="Walk-forward backtest, multi-asset portfolio, Monte Carlo &amp; optimizer" role="tab">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>
+              <span>Quant Lab</span>
+              <kbd class="mono">2</kbd>
+            </button>
+            <button class="tab-btn" data-tab="analytics" data-code="03" data-title="AI Analytics &amp; Journal" data-sub="Objective Gemini Veto Scorecard, regime attribution &amp; CSV/MD exports" role="tab">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"><path d="M21 12A9 9 0 1 1 12 3"/><polyline points="12 3 12 12 21 12"/></svg>
+              <span>AI Analytics</span>
+              <kbd class="mono">3</kbd>
+            </button>
+            <button class="tab-btn" data-tab="models" data-code="04" data-title="Ensemble ML &amp; Drift Monitor" data-sub="LightGBM + XGBoost feature importance &amp; scheduled auto-retraining" role="tab">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"><rect x="4" y="4" width="16" height="16"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+              <span>ML &amp; Drift</span>
+              <kbd class="mono">4</kbd>
+            </button>
+            <button class="tab-btn" data-tab="settings" data-code="05" data-title="System Configuration" data-sub="Gemini 4 API, ensemble weights, risk guardrails, alerts &amp; exchange testnet" role="tab">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+              <span>Configuration</span>
+              <kbd class="mono">5</kbd>
+            </button>
+          </nav>
+        </div>
+
+        <div class="nav-block">
+          <div class="rail-label mono">02 // MARKET WATCH</div>
+          <div id="sidebarWatchlist" class="watchlist-stack">
+            <div class="watchlist-empty mono">SYNCING QUOTES...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="rail-label mono" style="padding: 8px 12px 6px;">03 // SYSTEM TELEMETRY</div>
+        <div class="telemetry-spec">
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">EXEC</span>
+            <span id="execModeBadge" class="stamp stamp-tech">PAPER LOCAL</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">MARKET</span>
+            <span id="marketTypeBadge" class="stamp stamp-muted">SPOT 1x</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">AI</span>
+            <span id="geminiStatusBadge" class="stamp stamp-warn">HEURISTIC</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">ALERTS</span>
+            <span id="alertsStatusBadge" class="stamp stamp-muted">OFF</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">FEED</span>
+            <span id="wsFeedBadge" class="stamp stamp-muted">POLLING</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">USER WS</span>
+            <span id="userWsBadge" class="stamp stamp-muted">IDLE</span>
+          </div>
+          <div class="telemetry-row">
+            <span class="telemetry-key mono">STREAM</span>
+            <span id="wsStatusBadge" class="stamp stamp-muted"><i class="led"></i>INIT</span>
+          </div>
+          <div id="operatorRow" class="operator-bar hidden">
+            <span id="operatorNameBadge" class="mono small text-accent">OP: --</span>
+            <button id="btnLogout" class="btn btn-ghost btn-sm" type="button" style="height:22px;padding:0 7px;font-size:10px;">Logout</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ==================== MAIN CONSOLE COLUMN ==================== -->
+    <div class="workspace-col">
+      <!-- Flush 50px Command Bar -->
+      <header class="command-bar">
+        <div class="command-title-wrap">
+          <div class="view-crumb">
+            <span id="activeViewCode" class="view-code mono">01</span>
+            <span class="view-slash mono">/</span>
+            <h1 id="activeViewTitle" class="view-title">Live Execution Terminal</h1>
+          </div>
+          <span id="activeViewSub" class="view-sub">Real-time market telemetry, ensemble signals &amp; Gemini 4 validation</span>
+        </div>
+
+        <div class="command-actions">
+          <span id="lastCycleBadge" class="cycle-readout mono">IDLE · NOT SCANNED</span>
+          <div class="cmd-divider" aria-hidden="true"></div>
+          <button id="btnStartPause" class="btn btn-primary" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span>Start Bot</span>
+          </button>
+          <button id="btnCycleNow" class="btn btn-secondary" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Run Cycle</span>
+          </button>
+          <button id="btnKillSwitch" class="btn btn-danger-outline" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>Kill-Switch: OFF</span>
+          </button>
+        </div>
+        <div id="cmdCycleProgress" class="cmd-cycle-progress hidden" aria-hidden="true">
+          <div id="cmdCycleFill" class="cmd-cycle-fill"></div>
+        </div>
+      </header>
+
+      <!-- Full-Bleed Circuit Breaker Alert Strip -->
+      <div id="safetyBanner" class="safety-banner hidden">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polygon points="12 3 22 20 2 20 12 3"/><line x1="12" y1="10" x2="12" y2="14"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        <span id="safetyBannerText" class="mono"></span>
+      </div>
+
+      <main class="workspace-main">
+      <!-- ==================== TAB 1: LIVE EXECUTION TERMINAL ==================== -->
+      <section id="tab-live" class="tab-panel active">
+        <!-- Full-Bleed 5-Column Account Telemetry Ribbon -->
+        <section class="kpi-ribbon">
+          <div class="kpi-cell">
+            <div class="kpi-label mono">01 · TOTAL EQUITY</div>
+            <div id="kpiEquity" class="kpi-value mono">$10,000.00</div>
+            <div id="kpiInitial" class="kpi-sub mono">INIT $10,000.00</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">02 · AVAILABLE CASH</div>
+            <div id="kpiCash" class="kpi-value mono">$10,000.00</div>
+            <div id="kpiPositionsVal" class="kpi-sub mono">EXPOSURE $0.00</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">03 · TOTAL PNL</div>
+            <div id="kpiTotalPnl" class="kpi-value mono">+$0.00</div>
+            <div id="kpiTotalPnlPct" class="kpi-sub mono">+0.00%</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">04 · DAILY PNL / DD</div>
+            <div id="kpiDailyPnl" class="kpi-value mono">+0.00%</div>
+            <div id="kpiDrawdown" class="kpi-sub mono">DD 0.00%</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">05 · WIN RATE / PF</div>
+            <div id="kpiWinRate" class="kpi-value mono">0.0%</div>
+            <div id="kpiTradesPF" class="kpi-sub mono">0 TRADES · PF 0.00</div>
+          </div>
+        </section>
+
+        <!-- Seamless 2-Column Split Execution Deck -->
+        <section class="live-split">
+          <!-- Left Primary Execution Deck -->
+          <div class="live-primary">
+            <!-- Single-Row 42px Chart Instrument Header -->
+            <div class="chart-bar">
+              <div class="chart-bar-left">
+                <select id="chartSymbol" class="symbol-select mono" aria-label="Pilih Simbol">
+                  <option value="BTC/USDT">BTC/USDT</option>
+                  <option value="ETH/USDT">ETH/USDT</option>
+                  <option value="SOL/USDT">SOL/USDT</option>
+                </select>
+                <span id="livePriceTag" class="live-price mono">--</span>
+                <span id="regimePill" class="stamp stamp-muted">REGIME: --</span>
+              </div>
+
+              <div class="chart-bar-right">
+                <div class="tf-group" role="group" aria-label="Timeframe">
+                  <button type="button" class="tf-pill mono" data-tf="15m">15m</button>
+                  <button type="button" class="tf-pill mono active" data-tf="1h">1h</button>
+                  <button type="button" class="tf-pill mono" data-tf="4h">4h</button>
+                </div>
+                <select id="chartTimeframe" class="sr-only-select" aria-hidden="true" tabindex="-1">
+                  <option value="15m">15m</option>
+                  <option value="1h" selected>1h</option>
+                  <option value="4h">4h</option>
+                </select>
+
+                <span class="bar-sep" aria-hidden="true"></span>
+                <span class="legend-key mono"><i class="swatch-tech"></i>EMA21</span>
+                <span class="legend-key mono"><i class="swatch-accent"></i>EMA50</span>
+                <span class="bar-sep" aria-hidden="true"></span>
+
+                <button id="btnAskGemini" class="btn btn-accent btn-sm" type="button">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><circle cx="12" cy="12" r="8"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>
+                  <span>Validate AI</span>
+                </button>
+                <button id="btnRefreshChart" class="btn btn-ghost btn-sm btn-icon" type="button" title="Refresh Chart" aria-label="Muat ulang chart">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- Edge-to-Edge Candlestick + Volume Canvas -->
+            <div id="mainChart" class="chart-canvas chart-canvas-lg"></div>
+
+            <!-- Flush 4x2 Instrument Telemetry Matrix -->
+            <div class="telemetry-matrix">
+              <div class="t-cell">
+                <span class="t-key mono">RSI (14)</span>
+                <strong id="techRsi" class="t-val mono">--</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">ADX (14)</span>
+                <strong id="techAdx" class="t-val mono">--</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">ATR %</span>
+                <strong id="techAtr" class="t-val mono">--</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">FUNDING RATE</span>
+                <strong id="techFunding" class="t-val mono">--</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">OPEN INTEREST</span>
+                <strong id="techOi" class="t-val mono">--</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">FEAR &amp; GREED</span>
+                <strong id="techFng" class="t-val mono">--</strong>
+                <div class="micro-bar"><div id="fngBarFill" class="micro-bar-fill" style="width:50%;"></div></div>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">LGBM / XGB SPLIT</span>
+                <strong id="techEnsSplit" class="t-val mono">--</strong>
+                <div class="dual-micro-bar">
+                  <div class="micro-bar"><div id="ensLgbBar" class="micro-bar-fill fill-tech" style="width:0%;"></div></div>
+                  <div class="micro-bar"><div id="ensXgbBar" class="micro-bar-fill fill-pos" style="width:0%;"></div></div>
+                </div>
+              </div>
+              <div class="t-cell">
+                <span class="t-key mono">ENSEMBLE SIGNAL</span>
+                <strong id="techMlSignal" class="t-val mono">--</strong>
+              </div>
+            </div>
+
+            <!-- Flush Blotter: Open Positions -->
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">OPEN POSITIONS (SPOT / FUTURES)</h2>
+                <span id="openPosCount" class="stamp stamp-muted">0 OPEN</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table table-positions">
+                  <thead>
+                    <tr>
+                      <th>SIMBOL</th>
+                      <th>BROKER</th>
+                      <th class="num">QTY</th>
+                      <th class="num">ENTRY</th>
+                      <th class="num">MARK</th>
+                      <th>SL / TP1 / TP2</th>
+                      <th class="num">UNREALIZED PNL</th>
+                      <th class="col-sticky-action">AKSI</th>
+                    </tr>
+                  </thead>
+                  <tbody id="positionsBody">
+                    <tr><td colspan="8" class="empty-cell">Belum ada posisi terbuka. Klik <strong>Run Cycle</strong> untuk memindai pasar.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <!-- Flush Blotter: Closed Trades -->
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">TRADE EXECUTION HISTORY</h2>
+                <span id="tradesCountBadge" class="stamp stamp-muted">0 TRADES</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>WAKTU TUTUP</th>
+                      <th>SIMBOL</th>
+                      <th>BROKER</th>
+                      <th>ENTRY → EXIT</th>
+                      <th class="num">FEE</th>
+                      <th class="num">REALIZED PNL</th>
+                      <th>ALASAN</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tradesBody">
+                    <tr><td colspan="7" class="empty-cell">Belum ada transaksi selesai.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+
+          <!-- Right Intelligence & Equity Rail -->
+          <aside class="live-rail">
+            <section class="rail-pane sentinel-pane">
+              <div class="pane-head">
+                <h2 class="pane-title mono">00 // OCTAVIQ SENTINEL</h2>
+                <div class="head-inline">
+                  <button id="btnSentinelRoam" class="btn btn-ghost btn-sm mono text-pos" type="button" title="Tampilkan/Sembunyikan Laba-Laba Bebas" style="height:20px;padding:0 6px;font-size:9.5px;">ROAM: ON</button>
+                  <button id="btnSentinelAudio" class="btn btn-ghost btn-sm mono" type="button" title="Toggle Tactical Audio Feedback" style="height:20px;padding:0 6px;font-size:9.5px;">AUDIO: OFF</button>
+                  <span id="sentinelStateBadge" class="stamp stamp-warn"><i class="led"></i>STANDBY</span>
+                </div>
+              </div>
+              <div class="sentinel-metrics mono">
+                <div class="sm-cell"><span class="sm-k">TICKS/M</span><strong id="sentinelTickRate" class="sm-v">0</strong></div>
+                <div class="sm-cell"><span class="sm-k">TARGET</span><strong id="sentinelTargetSym" class="sm-v">--</strong></div>
+                <div class="sm-cell"><span class="sm-k">NEXT SCAN</span><strong id="sentinelCountdown" class="sm-v">PAUSED</strong></div>
+              </div>
+              <div id="sentinelTape" class="sentinel-tape mono" aria-live="polite">
+                <div class="tape-row text-muted">Menunggu telemetri WebSocket real-time...</div>
+              </div>
+            </section>
+
+            <section class="rail-pane">
+              <div class="pane-head">
+                <h2 class="pane-title mono">AI REASONING &amp; AUDIT LOG</h2>
+                <span class="stamp stamp-muted">STREAM</span>
+              </div>
+              <div id="aiFeed" class="ai-feed">
+                <div class="empty-box">Belum ada log AI. Klik <strong>Run Cycle</strong> atau <strong>Validate AI</strong>.</div>
+              </div>
+            </section>
+
+            <section class="rail-pane">
+              <div class="pane-head">
+                <h2 class="pane-title mono">PORTFOLIO EQUITY CURVE</h2>
+                <span class="stamp stamp-muted">REALTIME</span>
+              </div>
+              <div id="paperEquityChart" class="chart-canvas chart-canvas-mini"></div>
+            </section>
+
+            <section class="rail-pane">
+              <div class="pane-head">
+                <h2 class="pane-title mono">MARKET WIRE // RSS</h2>
+                <button id="btnRefreshNews" class="btn btn-ghost btn-sm btn-icon" type="button" title="Muat Ulang Berita" aria-label="Muat ulang berita">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+              <div id="newsFeed" class="news-feed">
+                <div class="empty-box">Memuat berita kripto...</div>
+              </div>
+            </section>
+          </aside>
+        </section>
+      </section>
+
+      <!-- ==================== TAB 2: QUANT RESEARCH LAB ==================== -->
+      <section id="tab-backtest" class="tab-panel">
+        <div class="subtab-rail" role="tablist">
+          <button class="subtab-btn mono active" data-subtab="single" type="button">01 / SINGLE-ASSET + MONTE CARLO</button>
+          <button class="subtab-btn mono" data-subtab="portfolio" type="button">02 / MULTI-ASSET PORTFOLIO</button>
+          <button class="subtab-btn mono" data-subtab="optimizer" type="button">03 / WALK-FORWARD OPTIMIZER</button>
+        </div>
+
+        <!-- SUBTAB A: Single-Asset Backtest -->
+        <section id="subtab-single" class="subtab-panel active">
+          <div class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">WALK-FORWARD BACKTEST PARAMETERS</h2>
+              <span class="stamp stamp-muted">STRICT OOS · NEXT-BAR OPEN · FEE 0.1% + SLIP 0.05%</span>
+            </div>
+            <form id="backtestForm" class="pane-body">
+              <div class="form-grid form-grid-4">
+                <label>
+                  <span>SIMBOL</span>
+                  <select id="btSymbol" class="select-input mono">
+                    <option value="BTC/USDT">BTC/USDT</option>
+                    <option value="ETH/USDT">ETH/USDT</option>
+                    <option value="SOL/USDT">SOL/USDT</option>
+                  </select>
+                </label>
+                <label>
+                  <span>TIMEFRAME</span>
+                  <select id="btTimeframe" class="select-input mono">
+                    <option value="15m">15m</option>
+                    <option value="1h" selected>1h</option>
+                    <option value="4h">4h</option>
+                  </select>
+                </label>
+                <label>
+                  <span>CANDLE COUNT</span>
+                  <input id="btBars" type="number" class="text-input mono" value="800" min="240" max="3000" step="20" />
+                </label>
+                <label>
+                  <span>INITIAL CAPITAL ($)</span>
+                  <input id="btCapital" type="number" class="text-input mono" value="10000" min="500" step="500" />
+                </label>
+                <label>
+                  <span>BUY THRESHOLD</span>
+                  <input id="btBuyThr" type="number" class="text-input mono" value="0.56" min="0.50" max="0.85" step="0.01" />
+                </label>
+                <label>
+                  <span>RISK / TRADE (%)</span>
+                  <input id="btRiskPct" type="number" class="text-input mono" value="1.5" min="0.2" max="5.0" step="0.1" />
+                </label>
+                <label>
+                  <span>ATR SL MULT</span>
+                  <input id="btSlMult" type="number" class="text-input mono" value="2.0" min="0.5" max="6.0" step="0.25" />
+                </label>
+                <label>
+                  <span>ATR TP MULT</span>
+                  <input id="btTpMult" type="number" class="text-input mono" value="3.0" min="1.0" max="10.0" step="0.25" />
+                </label>
+              </div>
+              <div class="form-footer">
+                <div class="switch-group">
+                  <label class="switch-row"><input id="btUseDeriv" type="checkbox" class="switch-input" checked /><span>Derivatives &amp; Fear/Greed</span></label>
+                  <label class="switch-row"><input id="btUseXgb" type="checkbox" class="switch-input" checked /><span>Ensemble (LGBM+XGB)</span></label>
+                  <label class="switch-row"><input id="btUseRegime" type="checkbox" class="switch-input" checked /><span>Regime Switching</span></label>
+                  <label class="switch-row"><input id="btUsePartialTp" type="checkbox" class="switch-input" checked /><span>Partial TP1 (50% + BE)</span></label>
+                  <label class="switch-row"><input id="btAllowShort" type="checkbox" class="switch-input" /><span>Enable Futures Short</span></label>
+                </div>
+                <button id="btnRunBacktest" class="btn btn-primary" type="submit">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                  <span>Run Walk-Forward Backtest</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <section id="btResultsWrap" class="hidden">
+            <div class="kpi-ribbon kpi-ribbon-6">
+              <div class="kpi-cell">
+                <div class="kpi-label mono">STRATEGY RETURN</div>
+                <div id="btReturn" class="kpi-value mono">--</div>
+                <div id="btFinalEq" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">BUY &amp; HOLD</div>
+                <div id="btBenchmark" class="kpi-value mono">--</div>
+                <div id="btOosBars" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">SHARPE / SORTINO</div>
+                <div id="btSharpe" class="kpi-value mono">--</div>
+                <div id="btSortino" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">MAX DRAWDOWN</div>
+                <div id="btMaxDd" class="kpi-value mono">--</div>
+                <div id="btFees" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">WIN RATE</div>
+                <div id="btWinRate" class="kpi-value mono">--</div>
+                <div id="btTotalTrades" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">PROFIT FACTOR · AUC</div>
+                <div id="btPf" class="kpi-value mono">--</div>
+                <div id="btAuc" class="kpi-sub mono">--</div>
+              </div>
+            </div>
+
+            <div id="btMonteCarloCard" class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">MONTE CARLO STRESS TEST (1,000× BOOTSTRAP)</h2>
+                <span id="mcBadge" class="stamp stamp-tech">--</span>
+              </div>
+              <div id="btMonteCarloGrid" class="mc-wrap"></div>
+            </div>
+
+            <div class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">OOS EQUITY CURVE VS BUY &amp; HOLD</h2>
+                <div class="head-inline">
+                  <span id="btRegimeSummary" class="text-muted mono small"></span>
+                  <span class="legend-key mono"><i class="swatch-pos"></i>STRATEGY</span>
+                  <span class="legend-key mono"><i class="swatch-muted"></i>BUY &amp; HOLD</span>
+                </div>
+              </div>
+              <div id="backtestChart" class="chart-canvas chart-canvas-md"></div>
+            </div>
+
+            <div class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">BACKTEST EXECUTION BLOTTER</h2>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>DIBUKA</th><th>DITUTUP</th><th>REGIME</th><th>ENTRY → EXIT</th><th class="num">FEE</th><th class="num">PNL ($)</th><th class="num">PNL (%)</th><th>ALASAN</th>
+                    </tr>
+                  </thead>
+                  <tbody id="btTradesBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- SUBTAB B: Multi-Asset Portfolio -->
+        <section id="subtab-portfolio" class="subtab-panel">
+          <div class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">MULTI-ASSET PORTFOLIO BACKTESTER</h2>
+              <span class="stamp stamp-muted">SHARED CAPITAL · EQUAL-WEIGHT B&amp;H · CORRELATION MATRIX</span>
+            </div>
+            <form id="portfolioForm" class="pane-body">
+              <div class="form-grid">
+                <label style="grid-column: span 2;">
+                  <span>WATCHLIST SYMBOLS (COMMA)</span>
+                  <input id="pfSymbols" type="text" class="text-input mono" value="BTC/USDT,ETH/USDT,SOL/USDT" />
+                </label>
+                <label>
+                  <span>TIMEFRAME</span>
+                  <select id="pfTimeframe" class="select-input mono">
+                    <option value="15m">15m</option>
+                    <option value="1h" selected>1h</option>
+                    <option value="4h">4h</option>
+                  </select>
+                </label>
+                <label>
+                  <span>CANDLES / ASSET</span>
+                  <input id="pfBars" type="number" class="text-input mono" value="700" min="240" max="2000" step="20" />
+                </label>
+                <label>
+                  <span>SHARED CAPITAL ($)</span>
+                  <input id="pfCapital" type="number" class="text-input mono" value="10000" min="500" step="500" />
+                </label>
+                <label>
+                  <span>MAX CONCURRENT SLOTS</span>
+                  <input id="pfMaxOpen" type="number" class="text-input mono" value="3" min="1" max="10" />
+                </label>
+              </div>
+              <div class="form-footer">
+                <div class="switch-group">
+                  <label class="switch-row"><input id="pfUseDeriv" type="checkbox" class="switch-input" checked /><span>Derivatives</span></label>
+                  <label class="switch-row"><input id="pfUseXgb" type="checkbox" class="switch-input" checked /><span>Ensemble LGBM+XGB</span></label>
+                  <label class="switch-row"><input id="pfUseRegime" type="checkbox" class="switch-input" checked /><span>Regime Switching</span></label>
+                  <label class="switch-row"><input id="pfUsePartialTp" type="checkbox" class="switch-input" checked /><span>Partial TP1</span></label>
+                </div>
+                <button id="btnRunPortfolio" class="btn btn-primary" type="submit">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                  <span>Run Portfolio Backtest</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <section id="pfResultsWrap" class="hidden">
+            <div class="kpi-ribbon kpi-ribbon-6">
+              <div class="kpi-cell">
+                <div class="kpi-label mono">PORTFOLIO RETURN</div>
+                <div id="pfReturn" class="kpi-value mono">--</div>
+                <div id="pfFinalEq" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">EQUAL-WEIGHT B&amp;H</div>
+                <div id="pfBenchmark" class="kpi-value mono">--</div>
+                <div id="pfOosBars" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">SHARPE / SORTINO</div>
+                <div id="pfSharpe" class="kpi-value mono">--</div>
+                <div id="pfSortino" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">MAX DRAWDOWN</div>
+                <div id="pfMaxDd" class="kpi-value mono">--</div>
+                <div id="pfFees" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">WIN RATE</div>
+                <div id="pfWinRate" class="kpi-value mono">--</div>
+                <div id="pfTrades" class="kpi-sub mono">--</div>
+              </div>
+              <div class="kpi-cell">
+                <div class="kpi-label mono">PROFIT FACTOR</div>
+                <div id="pfFactor" class="kpi-value mono">--</div>
+                <div id="pfSlots" class="kpi-sub mono">--</div>
+              </div>
+            </div>
+
+            <div class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">MULTI-ASSET PORTFOLIO EQUITY VS BENCHMARK</h2>
+                <div class="head-inline">
+                  <span class="legend-key mono"><i class="swatch-pos"></i>PORTFOLIO (OOS)</span>
+                  <span class="legend-key mono"><i class="swatch-muted"></i>EQUAL-WEIGHT B&amp;H</span>
+                </div>
+              </div>
+              <div id="portfolioChart" class="chart-canvas chart-canvas-md"></div>
+            </div>
+
+            <div class="split-2">
+              <div class="pane-block">
+                <div class="pane-head"><h2 class="pane-title mono">PER-ASSET ATTRIBUTION</h2></div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>SIMBOL</th><th class="num">TRADES</th><th class="num">WIN RATE</th><th class="num">REALIZED PNL</th><th class="num">OOS AUC</th></tr>
+                    </thead>
+                    <tbody id="pfAssetBody"></tbody>
+                  </table>
+                </div>
+              </div>
+              <div class="pane-block">
+                <div class="pane-head"><h2 class="pane-title mono">RETURN CORRELATION HEATMAP</h2></div>
+                <div id="pfCorrWrap" class="table-wrap"></div>
+              </div>
+            </div>
+
+            <div class="pane-block">
+              <div class="pane-head"><h2 class="pane-title mono">PORTFOLIO MONTE CARLO STRESS TEST (1,000×)</h2></div>
+              <div id="pfMonteCarloGrid" class="mc-wrap"></div>
+            </div>
+          </section>
+        </section>
+
+        <!-- SUBTAB C: Walk-Forward Optimizer -->
+        <section id="subtab-optimizer" class="subtab-panel">
+          <div class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">WALK-FORWARD PARAMETER OPTIMIZER (65% OPT · 35% HOLDOUT)</h2>
+              <span class="stamp stamp-muted">36 COMBINATIONS · ANTI-OVERFIT CHECK</span>
+            </div>
+            <form id="optimizerForm" class="pane-body">
+              <div class="form-grid">
+                <label>
+                  <span>SIMBOL</span>
+                  <select id="optSymbol" class="select-input mono">
+                    <option value="BTC/USDT">BTC/USDT</option>
+                    <option value="ETH/USDT">ETH/USDT</option>
+                    <option value="SOL/USDT">SOL/USDT</option>
+                  </select>
+                </label>
+                <label>
+                  <span>TIMEFRAME</span>
+                  <select id="optTimeframe" class="select-input mono">
+                    <option value="15m">15m</option>
+                    <option value="1h" selected>1h</option>
+                    <option value="4h">4h</option>
+                  </select>
+                </label>
+                <label>
+                  <span>CANDLE COUNT</span>
+                  <input id="optBars" type="number" class="text-input mono" value="800" min="300" max="3000" step="100" />
+                </label>
+                <label>
+                  <span>SIMULATION CAPITAL ($)</span>
+                  <input id="optCapital" type="number" class="text-input mono" value="10000" min="500" step="500" />
+                </label>
+                <div class="form-submit">
+                  <button id="btnRunOptimizer" class="btn btn-primary full-width" type="submit">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+                    <span>Run Parameter Optimizer</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <section id="optResultsWrap" class="hidden">
+            <div id="optWarningBanner" class="safety-banner hidden">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polygon points="12 3 22 20 2 20 12 3"/><line x1="12" y1="10" x2="12" y2="14"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <span class="mono">OVERFIT WARNING: Performa 35% Holdout jauh di bawah 65% slice optimasi. Evaluasi ulang sebelum menerapkan parameter.</span>
+            </div>
+
+            <div class="split-2">
+              <div class="pane-block">
+                <div class="pane-head">
+                  <h2 class="pane-title mono">OPTIMAL PARAMETERS</h2>
+                  <button id="btnApplyBestParams" class="btn btn-accent btn-sm" type="button">Apply to Live Bot</button>
+                </div>
+                <div id="optBestParamsBox" class="metric-matrix metric-matrix-4"></div>
+              </div>
+              <div class="pane-block">
+                <div class="pane-head">
+                  <h2 class="pane-title mono">OPT (65%) VS HOLDOUT (35%)</h2>
+                  <span id="optGenBadge" class="stamp stamp-pos">GENERALIZATION OK</span>
+                </div>
+                <div id="optHoldoutCompare" class="metric-matrix metric-matrix-4"></div>
+              </div>
+            </div>
+
+            <div class="pane-block">
+              <div class="pane-head"><h2 class="pane-title mono">TOP 10 PARAMETER TRIALS (SHARPE &amp; CALMAR RANKED)</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th><th class="num">BUY THR</th><th class="num">SL MULT</th><th class="num">TP MULT</th><th>PARTIAL TP1</th><th class="num">SCORE</th><th class="num">RETURN</th><th class="num">SHARPE</th><th class="num">MAX DD</th><th class="num">WIN RATE</th><th class="num">TRADES</th>
+                    </tr>
+                  </thead>
+                  <tbody id="optTrialsBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </section>
+      </section>
+
+      <!-- ==================== TAB 3: AI ANALYTICS & JOURNAL EXPORT ==================== -->
+      <section id="tab-analytics" class="tab-panel">
+        <div class="action-strip">
+          <div class="head-inline">
+            <span class="pane-title mono">EXPORT JOURNAL &amp; AUDIT DATA</span>
+            <a class="btn btn-primary btn-sm" href="/api/export/journal.md" download="octaviq_trading_journal.md">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><path d="M21 15v4H3v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Journal (.md)</span>
+            </a>
+            <a class="btn btn-secondary btn-sm" href="/api/export/trades.csv" download="octaviq_trades.csv">Trades (.csv)</a>
+            <a class="btn btn-secondary btn-sm" href="/api/export/ai-logs.csv" download="octaviq_ai_logs.csv">AI Logs (.csv)</a>
+            <a class="btn btn-secondary btn-sm" href="/api/export/equity.csv" download="octaviq_equity.csv">Equity (.csv)</a>
+          </div>
+          <button id="btnRefreshAnalytics" class="btn btn-ghost btn-sm" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        <section class="pane-block">
+          <div class="pane-head">
+            <h2 class="pane-title mono">AI VETO SCORECARD // GEMINI 4 VALUE-ADD</h2>
+            <span id="vetoValueAddBadge" class="stamp stamp-tech">AI VALUE-ADD: --</span>
+          </div>
+          <div class="kpi-ribbon">
+            <div class="kpi-cell">
+              <div class="kpi-label mono">BUY CANDIDATES / VETO</div>
+              <div id="scTotalVetoes" class="kpi-value mono">0 / 0</div>
+              <div id="scEvalVetoes" class="kpi-sub mono">0 VETO EVALUATED</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label mono">VETO SAVE ACCURACY</div>
+              <div id="scVetoAcc" class="kpi-value mono">0.0%</div>
+              <div id="scAvoidedLoss" class="kpi-sub mono">AVOIDED LOSS: 0.00%</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label mono">AVG RETURN POST-VETO</div>
+              <div id="scAvgVetoRet" class="kpi-value mono">0.00%</div>
+              <div class="kpi-sub mono">NEGATIVE = ACCURATE VETO</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label mono">APPROVED WIN RATE</div>
+              <div id="scAppWinRate" class="kpi-value mono">0.0%</div>
+              <div id="scAvgAppRet" class="kpi-sub mono">AVG RET: 0.00%</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label mono">NET AI VALUE-ADD</div>
+              <div id="scValueAdd" class="kpi-value mono">0.00%</div>
+              <div class="kpi-sub mono">APPROVE RET − VETO RET</div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>WAKTU</th><th>SIMBOL</th><th>DECISION</th><th>SOURCE</th><th class="num">SIGNAL PRICE</th><th class="num">+HORIZON PRICE</th><th class="num">FWD RETURN</th><th>OUTCOME</th>
+                </tr>
+              </thead>
+              <tbody id="vetoEvalBody">
+                <tr><td colspan="8" class="empty-cell">Belum ada sinyal BUY yang melewati horizon evaluasi.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <div class="split-2">
+          <div class="pane-block">
+            <div class="pane-head"><h2 class="pane-title mono">PNL ATTRIBUTION // MARKET REGIME</h2></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>REGIME</th><th class="num">TRADES</th><th class="num">WIN RATE</th><th class="num">TOTAL PNL</th><th class="num">AVG %</th></tr></thead>
+                <tbody id="anaRegimeBody"><tr><td colspan="5" class="empty-cell">Belum ada trade.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="pane-block">
+            <div class="pane-head"><h2 class="pane-title mono">PNL ATTRIBUTION // EXIT REASON</h2></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>REASON</th><th class="num">TRADES</th><th class="num">WIN RATE</th><th class="num">TOTAL PNL</th><th class="num">AVG %</th></tr></thead>
+                <tbody id="anaReasonBody"><tr><td colspan="5" class="empty-cell">Belum ada trade.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="split-2">
+          <div class="pane-block">
+            <div class="pane-head"><h2 class="pane-title mono">PNL ATTRIBUTION // SYMBOL</h2></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>SYMBOL</th><th class="num">TRADES</th><th class="num">WIN RATE</th><th class="num">TOTAL PNL</th><th class="num">AVG %</th></tr></thead>
+                <tbody id="anaSymbolBody"><tr><td colspan="5" class="empty-cell">Belum ada trade.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="pane-block">
+            <div class="pane-head"><h2 class="pane-title mono">LIVE PAPER / TESTNET MONTE CARLO (1,000×)</h2></div>
+            <div id="liveMonteCarloGrid" class="mc-wrap">
+              <div class="empty-box">Minimal 2 transaksi selesai diperlukan untuk simulasi Monte Carlo live.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: ENSEMBLE ML & DRIFT MONITOR ==================== -->
+      <section id="tab-models" class="tab-panel">
+        <section class="pane-block">
+          <div class="pane-head">
+            <h2 class="pane-title mono">MODEL DRIFT MONITOR &amp; AUTO-RETRAINING</h2>
+            <div class="head-inline">
+              <span id="driftPolicyBadge" class="stamp stamp-tech">AUTO-RETRAIN: ON</span>
+              <button id="btnRetrainAll" class="btn btn-accent btn-sm" type="button">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span>Retrain All Watchlist</span>
+              </button>
+            </div>
+          </div>
+          <div id="driftGrid" class="drift-matrix">
+            <div class="empty-box">Memuat status kesehatan model...</div>
+          </div>
+        </section>
+
+        <section class="pane-block">
+          <div class="pane-head">
+            <h2 class="pane-title mono">TRAIN ENSEMBLE MODEL (LIGHTGBM + XGBOOST · PURGED WF-CV)</h2>
+          </div>
+          <form id="trainForm" class="pane-body">
+            <div class="form-grid">
+              <label>
+                <span>SIMBOL</span>
+                <select id="trSymbol" class="select-input mono">
+                  <option value="BTC/USDT">BTC/USDT</option>
+                  <option value="ETH/USDT">ETH/USDT</option>
+                  <option value="SOL/USDT">SOL/USDT</option>
+                </select>
+              </label>
+              <label>
+                <span>TIMEFRAME</span>
+                <select id="trTimeframe" class="select-input mono">
+                  <option value="15m">15m</option>
+                  <option value="1h" selected>1h</option>
+                  <option value="4h">4h</option>
+                </select>
+              </label>
+              <label>
+                <span>TRAINING BARS</span>
+                <input id="trBars" type="number" class="text-input mono" value="1000" min="300" max="3000" step="100" />
+              </label>
+              <div class="form-submit">
+                <button id="btnTrainModel" class="btn btn-primary full-width" type="submit">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span>Train Ensemble Model</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <div id="modelsGrid" class="models-matrix">
+          <div class="empty-box">Belum ada model tersimpan. Klik <strong>Train Ensemble Model</strong> atau jalankan Backtest.</div>
+        </div>
+
+        <section class="pane-block">
+          <div class="pane-head">
+            <h2 class="pane-title mono">TRAINING &amp; AUTO-RETRAINING HISTORY</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>WAKTU</th><th>SIMBOL</th><th>PEMICU</th><th class="num">ENSEMBLE AUC</th><th class="num">LGBM AUC</th><th class="num">XGB AUC</th><th class="num">OOS ACCURACY</th><th class="num">SAMPLES</th>
+                </tr>
+              </thead>
+              <tbody id="modelHistoryBody">
+                <tr><td colspan="8" class="empty-cell">Belum ada riwayat training.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- ==================== TAB 5: SYSTEM CONFIGURATION ==================== -->
+      <section id="tab-settings" class="tab-panel">
+        <form id="settingsForm">
+          <div class="action-strip settings-strip-sticky">
+            <div class="head-inline">
+              <span class="pane-title mono">ENGINE CONFIGURATION · PERSISTED LOCALLY TO SQLITE &amp; .ENV</span>
+              <span id="settingsDirtyPill" class="stamp stamp-muted">SYNCED</span>
+            </div>
+            <button id="btnSaveSettings" class="btn btn-primary btn-sm" type="submit">Save All Configuration</button>
+          </div>
+
+          <div class="settings-matrix">
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">01 // GEMINI 4 AI VALIDATOR</h2>
+                <span id="settingsKeyStatus" class="stamp stamp-warn">FALLBACK MODE</span>
+              </div>
+              <div class="pane-body stack-form">
+                <label>
+                  <span>GEMINI_API_KEY (STORED LOCALLY IN .ENV)</span>
+                  <input id="setApiKey" type="password" class="text-input mono" placeholder="Kosongkan jika tidak ingin mengubah" autocomplete="off" />
+                </label>
+                <label>
+                  <span>MODEL GEMINI (INTERACTIONS API)</span>
+                  <select id="setGeminiModel" class="select-input mono">
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Cepat · Optimal Free/Paid)</option>
+                    <option value="gemini-4-hydrogen">gemini-4-hydrogen (Seimbang · Auto-Failover)</option>
+                    <option value="gemini-4-argon">gemini-4-argon (High-Reasoning · Deep Analysis)</option>
+                    <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Lightweight)</option>
+                    <option value="gemini-4-carbon">gemini-4-carbon (Frontier · Paid Tier)</option>
+                    <option value="gemini-4-neon">gemini-4-neon (Frontier Fast · Paid Tier)</option>
+                  </select>
+                </label>
+                <label class="switch-row">
+                  <input id="setGoogleSearch" type="checkbox" class="switch-input" checked />
+                  <span>Aktifkan Google Search Grounding (berita kripto real-time)</span>
+                </label>
+                <label>
+                  <span>VALIDATION COOLDOWN CACHE (SEC)</span>
+                  <input id="setCooldown" type="number" class="text-input mono" value="900" min="30" max="86400" />
+                </label>
+              </div>
+            </section>
+
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">02 // ENSEMBLE ML, ALPHA &amp; DRIFT</h2>
+              </div>
+              <div class="pane-body stack-form">
+                <label>
+                  <span>TARGET LABELING MODE</span>
+                  <select id="setLabelingMode" class="select-input mono">
+                    <option value="triple_barrier">Triple-Barrier (ATR TP/SL + Vertical Expiry)</option>
+                    <option value="forward_return">Forward Return (Threshold Klasik)</option>
+                  </select>
+                </label>
+                <label class="switch-row">
+                  <input id="setAlphaFeatures" type="checkbox" class="switch-input" checked />
+                  <span>Alpha MTF 4H/1D + Cross-Asset BTC Context (46 Fitur Kausal)</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setProbCalib" type="checkbox" class="switch-input" checked />
+                  <span>Out-of-Fold Probability Calibration (Platt Scaling)</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setEnableDeriv" type="checkbox" class="switch-input" checked />
+                  <span>Gunakan Fitur Derivatives (Funding Rate, Open Interest, Fear &amp; Greed)</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setEnableXgb" type="checkbox" class="switch-input" checked />
+                  <span>Aktifkan Ensemble LightGBM + XGBoost</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setEnableRegime" type="checkbox" class="switch-input" checked />
+                  <span>Aktifkan Regime Switching (Trending / Sideways / Volatility Shield)</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setAutoRetrain" type="checkbox" class="switch-input" checked />
+                  <span>Aktifkan Auto-Retraining Terjadwal &amp; Saat Drift Terdeteksi</span>
+                </label>
+                <div class="three-col">
+                  <label>
+                    <span>LGBM WEIGHT</span>
+                    <input id="setLgbmWeight" type="number" class="text-input mono" step="0.05" min="0" max="1" value="0.55" />
+                  </label>
+                  <label>
+                    <span>RETRAIN (DAYS)</span>
+                    <input id="setRetrainDays" type="number" class="text-input mono" min="1" max="90" value="7" />
+                  </label>
+                  <label>
+                    <span>DRIFT DROP (%)</span>
+                    <input id="setDriftDrop" type="number" class="text-input mono" step="1" min="2" max="40" value="8" />
+                  </label>
+                </div>
+              </div>
+            </section>
+
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">03 // EXECUTION BROKER, FUTURES &amp; RECONCILE</h2>
+                <span id="testnetKeyStatus" class="stamp stamp-muted">LOCAL PAPER</span>
+              </div>
+              <div class="pane-body stack-form">
+                <div class="two-col">
+                  <label>
+                    <span>EXECUTION MODE</span>
+                    <select id="setExecMode" class="select-input mono">
+                      <option value="PAPER_LOCAL">PAPER_LOCAL (Virtual Lokal)</option>
+                      <option value="EXCHANGE_TESTNET">EXCHANGE_TESTNET (Sandbox)</option>
+                      <option value="EXCHANGE_LIVE">EXCHANGE_LIVE (Wajib Armed .env)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>ORDER TYPE</span>
+                    <select id="setOrderType" class="select-input mono">
+                      <option value="MARKET">MARKET (Idempotent Fill)</option>
+                      <option value="LIMIT_IOC">LIMIT_IOC (Slippage-Capped)</option>
+                      <option value="SMART_MAKER">SMART_MAKER (Orderbook Limit-Chase + Fallback)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label>
+                    <span>MARKET TYPE</span>
+                    <select id="setMarketType" class="select-input mono">
+                      <option value="spot">Spot Market (1x · LONG Only)</option>
+                      <option value="futures">Perpetual Futures (Isolated · LONG &amp; SHORT)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>FUTURES LEVERAGE (1x–5x)</span>
+                    <input id="setFuturesLev" type="number" class="text-input mono" step="1" min="1" max="5" value="1" />
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label>
+                    <span>TESTNET EXCHANGE</span>
+                    <select id="setTestnetExchange" class="select-input mono">
+                      <option value="binance">Binance Testnet (Spot / Futures · Cek geo-region)</option>
+                      <option value="bybit">Bybit Testnet (Spot / Futures · Cek geo-region)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>MAX SPREAD GUARD (%)</span>
+                    <input id="setMaxSpread" type="number" class="text-input mono" step="0.05" min="0.05" max="5.0" value="0.35" />
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label>
+                    <span>TESTNET API KEY (.ENV)</span>
+                    <input id="setTestnetKey" type="password" class="text-input mono" placeholder="Kosongkan jika tetap" autocomplete="off" />
+                  </label>
+                  <label>
+                    <span>TESTNET API SECRET (.ENV)</span>
+                    <input id="setTestnetSecret" type="password" class="text-input mono" placeholder="Kosongkan jika tetap" autocomplete="off" />
+                  </label>
+                </div>
+                <label class="switch-row">
+                  <input id="setEnableShort" type="checkbox" class="switch-input" />
+                  <span>Aktifkan Short Selling (Sinyal SELL membuka posisi SHORT di Futures)</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setNativeSlTp" type="checkbox" class="switch-input" checked />
+                  <span>Pasang Exchange-Native Stop-Loss (proteksi server exchange saat crash)</span>
+                </label>
+                <label class="switch-row">
+                  <input id="setUserDataWs" type="checkbox" class="switch-input" checked />
+                  <span>Private User Data WebSocket (Instant Fill, SL Trigger &amp; Balance Sync)</span>
+                </label>
+                <div class="head-inline" style="flex-wrap:wrap;">
+                  <button id="btnTestTestnet" class="btn btn-secondary btn-sm" type="button">Test Connection</button>
+                  <button id="btnReconcile" class="btn btn-accent btn-sm" type="button">Reconcile Exchange</button>
+                  <button id="btnPreset2Way" class="btn btn-ghost btn-sm" type="button">Preset 2-Way Futures</button>
+                  <span id="testnetCheckResult" class="small mono text-muted"></span>
+                </div>
+              </div>
+            </section>
+
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">04 // TELEGRAM &amp; DISCORD ALERTS</h2>
+                <div class="head-inline">
+                  <span id="tgBotStatusBadge" class="stamp stamp-muted">2-WAY OFF</span>
+                  <span id="notifStatusBadge" class="stamp stamp-muted">OFF</span>
+                </div>
+              </div>
+              <div class="pane-body stack-form">
+                <div class="two-col">
+                  <label>
+                    <span>TELEGRAM BOT TOKEN (.ENV)</span>
+                    <input id="setTgToken" type="password" class="text-input mono" placeholder="123456:ABC-..." autocomplete="off" />
+                  </label>
+                  <label>
+                    <span>TELEGRAM CHAT ID</span>
+                    <input id="setTgChat" type="text" class="text-input mono" placeholder="987654321" />
+                  </label>
+                </div>
+                <label>
+                  <span>DISCORD WEBHOOK URL (.ENV)</span>
+                  <input id="setDiscordUrl" type="password" class="text-input mono" placeholder="https://discord.com/api/webhooks/..." autocomplete="off" />
+                </label>
+                <div class="two-col">
+                  <label class="switch-row"><input id="setNotifyTrade" type="checkbox" class="switch-input" checked /><span>Alert Entry &amp; Exit</span></label>
+                  <label class="switch-row"><input id="setNotifyVeto" type="checkbox" class="switch-input" checked /><span>Alert AI Veto</span></label>
+                  <label class="switch-row"><input id="setNotifyRisk" type="checkbox" class="switch-input" checked /><span>Alert Kill-Switch &amp; Drift</span></label>
+                  <label class="switch-row"><input id="setNotifyDaily" type="checkbox" class="switch-input" checked /><span>Ringkasan Harian</span></label>
+                </div>
+                <label class="switch-row">
+                  <input id="setTgCommands" type="checkbox" class="switch-input" checked />
+                  <span>Aktifkan Telegram 2-Way Remote Control (/status, /positions, /pnl, /scan, /pause, /kill)</span>
+                </label>
+                <div class="head-inline">
+                  <button id="btnTestAlert" class="btn btn-secondary btn-sm" type="button">Send Test Alert</button>
+                  <button id="btnSendDaily" class="btn btn-ghost btn-sm" type="button">Send Daily Summary</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">05 // MARKET FEED, WATCHLIST &amp; THRESHOLDS</h2>
+              </div>
+              <div class="pane-body stack-form">
+                <div class="two-col">
+                  <label>
+                    <span>PUBLIC DATA EXCHANGE (CCXT)</span>
+                    <select id="setExchange" class="select-input mono">
+                      <option value="binance">Binance (Public Spot)</option>
+                      <option value="bybit">Bybit (Public Spot)</option>
+                      <option value="okx">OKX (Public Spot &amp; WS · Global OK · Paper Only)</option>
+                      <option value="kucoin">KuCoin (Public Spot)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>POLL INTERVAL (SEC)</span>
+                    <input id="setPollInterval" type="number" class="text-input mono" value="60" min="10" max="3600" />
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label>
+                    <span>WATCHLIST (COMMA)</span>
+                    <input id="setWatchlist" type="text" class="text-input mono" value="BTC/USDT,ETH/USDT,SOL/USDT" />
+                  </label>
+                  <label>
+                    <span>PRIMARY TIMEFRAME</span>
+                    <select id="setTimeframe" class="select-input mono">
+                      <option value="15m">15m</option>
+                      <option value="1h">1h</option>
+                      <option value="4h">4h</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label>
+                    <span>ML BUY PROB THRESHOLD</span>
+                    <input id="setBuyThr" type="number" class="text-input mono" step="0.01" min="0.50" max="0.90" value="0.56" />
+                  </label>
+                  <label>
+                    <span>ML SELL PROB THRESHOLD</span>
+                    <input id="setSellThr" type="number" class="text-input mono" step="0.01" min="0.10" max="0.50" value="0.42" />
+                  </label>
+                </div>
+                <label class="switch-row">
+                  <input id="setAutoScanner" type="checkbox" class="switch-input" />
+                  <span>Auto-Rotate Watchlist via Dynamic Coin Scanner v6</span>
+                </label>
+                <div class="two-col">
+                  <label>
+                    <span>SCANNER TOP N PAIRS</span>
+                    <input id="setScannerTopN" type="number" class="text-input mono" min="1" max="10" value="4" />
+                  </label>
+                  <label>
+                    <span>MIN VOL 24H ($M USD)</span>
+                    <input id="setScannerMinVol" type="number" class="text-input mono" min="1" max="5000" step="1" value="25" />
+                  </label>
+                </div>
+                <div class="head-inline" style="flex-wrap:wrap;">
+                  <button id="btnRunScanner" class="btn btn-secondary btn-sm" type="button">Scan Top Coins</button>
+                  <button id="btnApplyScanner" class="btn btn-accent btn-sm" type="button">Scan &amp; Apply Watchlist</button>
+                </div>
+                <div id="scannerResultWrap" class="scanner-table-wrap hidden">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>PAIR</th><th class="num">PRICE</th><th class="num">24H %</th><th class="num">VOL ($M)</th><th class="num">SCORE</th><th>BIAS</th></tr>
+                    </thead>
+                    <tbody id="scannerResultBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">06 // RISK GUARDRAILS &amp; PARTIAL TP1</h2>
+              </div>
+              <div class="pane-body stack-form">
+                <div class="three-col">
+                  <label>
+                    <span>RISK / TRADE (%)</span>
+                    <input id="setRiskPct" type="number" class="text-input mono" step="0.05" min="0.2" max="10" value="1.5" />
+                  </label>
+                  <label>
+                    <span>MAX ALLOC (%)</span>
+                    <input id="setMaxPosPct" type="number" class="text-input mono" step="0.5" min="5" max="90" value="25" />
+                  </label>
+                  <label>
+                    <span>MAX OPEN SLOTS</span>
+                    <input id="setMaxOpen" type="number" class="text-input mono" min="1" max="10" value="3" />
+                  </label>
+                </div>
+                <div class="three-col">
+                  <label>
+                    <span>ATR SL MULT</span>
+                    <input id="setAtrSl" type="number" class="text-input mono" step="0.25" min="0.5" max="10" value="2.0" />
+                  </label>
+                  <label>
+                    <span>ATR TP1 MULT</span>
+                    <input id="setAtrTp1" type="number" class="text-input mono" step="0.25" min="0.5" max="8" value="1.5" />
+                  </label>
+                  <label>
+                    <span>ATR TP2 MULT</span>
+                    <input id="setAtrTp" type="number" class="text-input mono" step="0.25" min="0.5" max="15" value="3.0" />
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label class="switch-row"><input id="setEnablePartialTp" type="checkbox" class="switch-input" checked /><span>Aktifkan Partial TP1</span></label>
+                  <label class="switch-row"><input id="setBeOnTp1" type="checkbox" class="switch-input" checked /><span>Geser SL ke Break-Even</span></label>
+                </div>
+                <div class="three-col">
+                  <label>
+                    <span>TP1 CLOSE RATIO (%)</span>
+                    <input id="setPartialTpRatio" type="number" class="text-input mono" step="5" min="10" max="80" value="50" />
+                  </label>
+                  <label>
+                    <span>DAILY LOSS LIMIT (%)</span>
+                    <input id="setDailyLoss" type="number" class="text-input mono" step="0.5" min="1" max="50" value="5.0" />
+                  </label>
+                  <label>
+                    <span>MAX DRAWDOWN (%)</span>
+                    <input id="setMaxDd" type="number" class="text-input mono" step="0.5" min="2" max="80" value="15.0" />
+                  </label>
+                </div>
+                <div class="three-col">
+                  <label>
+                    <span>STALE DATA MAX (SEC)</span>
+                    <input id="setStaleSec" type="number" class="text-input mono" step="30" min="30" max="3600" value="300" />
+                  </label>
+                  <label>
+                    <span>MAX CONSEC LOSSES</span>
+                    <input id="setMaxConsecLoss" type="number" class="text-input mono" step="1" min="1" max="20" value="3" />
+                  </label>
+                  <label>
+                    <span>LOSS COOLDOWN (MIN)</span>
+                    <input id="setLossCooldown" type="number" class="text-input mono" step="5" min="5" max="1440" value="120" />
+                  </label>
+                </div>
+                <label class="switch-row">
+                  <input id="setCorrGuard" type="checkbox" class="switch-input" checked />
+                  <span>Portfolio Correlation &amp; Risk Heat Guard</span>
+                </label>
+                <div class="two-col">
+                  <label>
+                    <span>MAX PAIR CORRELATION</span>
+                    <input id="setMaxCorr" type="number" class="text-input mono" step="0.01" min="0.40" max="0.98" value="0.85" />
+                  </label>
+                  <label>
+                    <span>MAX PORTFOLIO HEAT (%)</span>
+                    <input id="setMaxHeat" type="number" class="text-input mono" step="0.5" min="1.0" max="30.0" value="6.0" />
+                  </label>
+                </div>
+              </div>
+            </section>
+
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">07 // PRODUCTION OPS, WS STREAM &amp; BACKUP</h2>
+                <span id="opsHealthBadge" class="stamp stamp-pos">HEALTHY</span>
+              </div>
+              <div class="pane-body stack-form">
+                <div id="opsMetricsGrid" class="ops-spec mono small">
+                  <div><span class="text-muted">UPTIME:</span> <strong id="opsUptime">--</strong></div>
+                  <div><span class="text-muted">DB SIZE:</span> <strong id="opsDbSize">--</strong></div>
+                  <div><span class="text-muted">LOSS STREAK:</span> <strong id="opsLossStreak">0</strong></div>
+                  <div><span class="text-muted">LAST BACKUP:</span> <strong id="opsLastBackup">--</strong></div>
+                </div>
+                <div class="two-col">
+                  <label class="switch-row"><input id="setWsStream" type="checkbox" class="switch-input" checked /><span>Real-Time Exchange WS</span></label>
+                  <label class="switch-row"><input id="setAutoBackup" type="checkbox" class="switch-input" checked /><span>Auto-Backup Harian DB</span></label>
+                </div>
+                <div class="head-inline">
+                  <button id="btnBackupNow" class="btn btn-secondary btn-sm" type="button">Backup SQLite Now</button>
+                  <button id="btnRefreshOps" class="btn btn-ghost btn-sm" type="button">Refresh Ops</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </form>
+
+        <div class="settings-matrix" style="border-top: 1px solid var(--border-hairline);">
+          <section class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">08 // OPERATOR SECURITY &amp; SESSION</h2>
+              <span id="authStateBadge" class="stamp stamp-pos">AUTH ACTIVE</span>
+            </div>
+            <form id="passwordForm" class="pane-body stack-form">
+              <div class="two-col">
+                <label>
+                  <span>CURRENT PASSWORD</span>
+                  <input id="setCurPassword" type="password" class="text-input mono" placeholder="Password saat ini" autocomplete="off" />
+                </label>
+                <label>
+                  <span>NEW PASSWORD (MIN 6)</span>
+                  <input id="setNewPassword" type="password" class="text-input mono" placeholder="Password baru" autocomplete="off" />
+                </label>
+              </div>
+              <div class="head-inline">
+                <button id="btnChangePassword" class="btn btn-accent btn-sm" type="submit">Update Operator Password</button>
+                <span id="pwdChangeResult" class="small mono text-muted"></span>
+              </div>
+            </form>
+          </section>
+
+          <section class="pane-block danger-zone">
+            <div class="pane-head">
+              <h2 class="pane-title mono text-neg">DANGER ZONE // RESET LOCAL PAPER ACCOUNT</h2>
+            </div>
+            <div class="pane-body danger-row">
+              <p class="text-muted small" style="margin: 0;">
+                Menghapus seluruh posisi virtual lokal, riwayat transaksi, kurva ekuitas, outcome prediksi, dan log AI untuk memulai simulasi baru.
+              </p>
+              <div class="reset-controls">
+                <input id="resetCapitalInput" type="number" class="text-input mono" value="10000" min="500" step="500" aria-label="Initial Capital" />
+                <button id="btnResetAccount" class="btn btn-danger btn-sm" type="button">Reset Paper Account</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Custom Precision Confirm Modal -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="mono small text-neg">CONFIRMATION REQUIRED</span>
+      </div>
+      <div class="modal-body">
+        <h3 id="confirmTitle" class="modal-title">Konfirmasi Tindakan</h3>
+        <p id="confirmMessage" class="modal-msg"></p>
+      </div>
+      <div class="modal-actions">
+        <button id="confirmCancel" class="btn btn-secondary btn-sm" type="button">Batal</button>
+        <button id="confirmOk" class="btn btn-danger btn-sm" type="button">Ya, Lanjutkan</button>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  <script src="/static/sentinel.js?v=7.1"></script>
+  <script src="/static/app.js?v=7.1"></script>
+</body>
+</html>
