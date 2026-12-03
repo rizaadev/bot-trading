@@ -388,3 +388,114 @@ def test_api_v7_static_assets_no_resize_observer_on_canvas(tmp_path: Path):
 
     sentinel_src = Path("web/static/sentinel.js").read_text(encoding="utf-8")
     assert "ResizeObserver" not in sentinel_src
+
+
+def test_secret_redacting_filter_and_httpx_log_level(tmp_path: Path):
+    import logging
+    from bot.ops.production import SecretRedactingFilter, configure_production_logging, redact_secrets
+
+    sample = "HTTP Request: GET https://api.telegram.org/bot1234567890:AAFakeTokenSecret_XYZ/getUpdates"
+    red = redact_secrets(sample)
+    assert "1234567890:AAFakeTokenSecret_XYZ" not in red
+    assert "/bot<REDACTED>/getUpdates" in red
+
+    filt = SecretRedactingFilter()
+    rec = logging.LogRecord(
+        name="httpx",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="GET %s",
+        args=("https://api.telegram.org/bot99887766:AAAnotherSecretToken/sendMessage",),
+        exc_info=None,
+    )
+    assert filt.filter(rec) is True
+    assert "AAAnotherSecretToken" not in rec.getMessage()
+
+    configure_production_logging(tmp_path / "logs")
+    assert logging.getLogger("httpx").level >= logging.WARNING
+
+
+def test_derivatives_okx_open_interest_fallback(tmp_path: Path, monkeypatch):
+    import httpx
+    from bot.data.derivatives import BINANCE_FAPI, OKX_API
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"HTTP {self.status_code}",
+                    request=httpx.Request("GET", BINANCE_FAPI),
+                    response=httpx.Response(self.status_code),
+                )
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url: str, params=None):
+            if url.startswith(BINANCE_FAPI):
+                return _FakeResp(451, {})
+            if url.startswith(OKX_API):
+                return _FakeResp(200, {"code": "0", "data": [["1796310000000", "2987809140.5", "100"], ["1796313600000", "3062477576.1", "110"]]})
+            raise AssertionError(url)
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    dsvc = DerivativesDataService(db=Database(tmp_path / "okx_oi.db"), offline_mode=False)
+    df = dsvc.fetch_open_interest_history("BTC/USDT", timeframe="1h", limit=10)
+    assert len(df) == 2
+    assert float(df["value"].iloc[-1]) == pytest.approx(3062477576.1)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_auto_restarts_dead_loop_and_alerts_ws_drop(tmp_path: Path):
+    from bot.data.news_feed import NewsFeedService
+    from bot.engine.paper_trader import PaperTradingEngine
+    from bot.notifications.notifier import NotificationService
+    from bot.risk.risk_manager import RiskManager
+
+    cfg = BotConfig(
+        data_dir=tmp_path / "wd_data",
+        enable_ws_market_stream=True,
+        enable_telegram_commands=False,
+        poll_interval_seconds=60,
+    )
+    db = Database(cfg.db_path)
+    db.update_account_state(bot_running=True)
+    md = MarketDataService(db=db, offline_mode=True)
+    notifier = MagicMock(spec=NotificationService)
+    engine = PaperTradingEngine(
+        config=cfg,
+        db=db,
+        market_data=md,
+        news_feed=NewsFeedService(offline_mode=True),
+        model_manager=SignalModelManager(models_dir=cfg.models_dir),
+        gemini_validator=GeminiTradeValidator(api_key=""),
+        risk_manager=RiskManager(),
+        notifier=notifier,
+    )
+    # Simulate dead background loop + WS disconnected for 6 minutes
+    engine._task = None
+    engine.ws_stream.connected = False
+    engine._ws_down_since = time.time() - 360.0
+
+    report = await engine.run_watchdog_check_once()
+    assert "loop_restarted" in report["actions"]
+    assert "ws_down_alert" in report["actions"]
+    assert engine.watchdog_restarts == 1
+    assert engine._task is not None
+    assert notifier.notify_risk_or_drift.call_count >= 2
+    await engine.shutdown()

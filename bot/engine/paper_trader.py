@@ -138,6 +138,13 @@ class PaperTradingEngine:
         self._cycle_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._watchdog_stop = asyncio.Event()
+        self._ws_down_since: float | None = None
+        self._ws_alert_sent: bool = False
+        self._stall_alert_sent: bool = False
+        self.watchdog_restarts: int = 0
+        self.last_watchdog_check_at: float = 0.0
         self.started_at: float = time.time()
         self.last_heartbeat_at: float = time.time()
         self.latest_scans: dict[str, dict[str, Any]] = {}
@@ -306,9 +313,22 @@ class PaperTradingEngine:
         state = self.db.get_account_state()
         if state["bot_running"] and not self.market_data.offline_mode:
             await self.start()
+        if not self.market_data.offline_mode and (
+            self._watchdog_task is None or self._watchdog_task.done()
+        ):
+            self._watchdog_stop.clear()
+            self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="octaviq-watchdog")
 
     async def shutdown(self) -> None:
         self._stop_event.set()
+        self._watchdog_stop.set()
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+        self._watchdog_task = None
         if self._task is not None and not self._task.done():
             self._task.cancel()
             try:
@@ -319,6 +339,89 @@ class PaperTradingEngine:
         await self.ws_stream.stop()
         await self.user_ws_stream.stop()
         await self.telegram_bot.stop()
+
+    async def run_watchdog_check_once(self) -> dict[str, Any]:
+        """Verify 24x7 loop health, WS connectivity, and Telegram polling; auto-recover if dead."""
+        now = time.time()
+        self.last_watchdog_check_at = now
+        actions: list[str] = []
+        state = self.db.get_account_state()
+        bot_running = bool(state.get("bot_running"))
+
+        if bot_running and (self._task is None or self._task.done()):
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._background_loop(), name="paper-trading-loop")
+            self.watchdog_restarts += 1
+            actions.append("loop_restarted")
+            await asyncio.to_thread(
+                self.notifier.notify_risk_or_drift,
+                title="WATCHDOG AUTO-RESTART · Trading Loop",
+                message=(
+                    f"Loop trading terdeteksi mati saat bot_running=True dan berhasil dinyalakan ulang "
+                    f"(restart ke-{self.watchdog_restarts})."
+                ),
+                level="warning",
+            )
+
+        if self.config.enable_ws_market_stream:
+            if self.ws_stream.connected:
+                self._ws_down_since = None
+                self._ws_alert_sent = False
+            else:
+                if self._ws_down_since is None:
+                    self._ws_down_since = now
+                down_sec = now - self._ws_down_since
+                if down_sec >= 300.0 and not self._ws_alert_sent:
+                    self._ws_alert_sent = True
+                    actions.append("ws_down_alert")
+                    await asyncio.to_thread(
+                        self.notifier.notify_risk_or_drift,
+                        title="WATCHDOG ALERT · Market WS Terputus > 5m",
+                        message=(
+                            f"Public Market WS ({self.config.exchange_id.upper()}) terputus selama "
+                            f"{int(down_sec)} detik. Fallback polling OHLCV masih berjalan."
+                        ),
+                        level="warning",
+                    )
+
+        stall_limit = max(300.0, float(self.config.poll_interval_seconds) * 4.0)
+        hb_age = now - self.last_heartbeat_at
+        if bot_running and hb_age > stall_limit:
+            if not self._stall_alert_sent:
+                self._stall_alert_sent = True
+                actions.append("heartbeat_stall_alert")
+                await asyncio.to_thread(
+                    self.notifier.notify_risk_or_drift,
+                    title="WATCHDOG ALERT · Heartbeat Stalled",
+                    message=f"Loop trading tidak memperbarui heartbeat selama {int(hb_age)} detik.",
+                    level="warning",
+                )
+        else:
+            self._stall_alert_sent = False
+
+        if self.config.enable_telegram_commands and self.config.has_telegram and not self.telegram_bot.running:
+            await self.telegram_bot.start()
+            actions.append("telegram_restarted")
+
+        return {
+            "checked_at": now,
+            "actions": actions,
+            "restarts": self.watchdog_restarts,
+            "ws_down_sec": int(now - self._ws_down_since) if self._ws_down_since else 0,
+        }
+
+    async def _watchdog_loop(self) -> None:
+        logger.info("24x7 Watchdog monitor started (interval=60s)")
+        while not self._watchdog_stop.is_set():
+            try:
+                await asyncio.wait_for(self._watchdog_stop.wait(), timeout=60.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.run_watchdog_check_once()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Watchdog check failed: %s", exc)
 
     async def _on_user_ws_event(self, event: UserExecutionEvent) -> None:
         """React immediately to Private Exchange User Data WS fills and balance events."""
@@ -567,6 +670,14 @@ class PaperTradingEngine:
             "db_size_kb": db_size_kb,
             "last_backup": self.last_backup,
             "backups": list_backups(self.config.backups_dir)[:10],
+            "watchdog": {
+                "active": bool(self._watchdog_task is not None and not self._watchdog_task.done()),
+                "restarts": self.watchdog_restarts,
+                "ws_down_sec": int(now - self._ws_down_since) if self._ws_down_since else 0,
+                "last_check_age_sec": (
+                    round(now - self.last_watchdog_check_at, 1) if self.last_watchdog_check_at > 0 else None
+                ),
+            },
             "last_error": self.last_error,
         }
 

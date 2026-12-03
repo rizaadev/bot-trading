@@ -159,6 +159,7 @@ class TelegramCommandBot:
                 f"Status: <code>{state_txt}</code> · Mode: <code>{summary.get('mode')}</code>\n\n"
                 "<b>Perintah Tersedia:</b>\n"
                 "• <code>/status</code> — Ringkasan ekuitas, mode, WS &amp; risk\n"
+                "• <code>/health</code> — Watchdog 24×7, heartbeat, DB &amp; konektivitas\n"
                 "• <code>/positions</code> — Daftar posisi terbuka + uPnL\n"
                 "• <code>/pnl</code> — Win rate, Profit Factor, Realized PnL\n"
                 "• <code>/scan</code> — Scan top koin likuid &amp; momentum\n"
@@ -175,6 +176,7 @@ class TelegramCommandBot:
             user_ws = "LIVE" if (s.get("user_ws_stream") or {}).get("connected") else "IDLE"
             state_txt = "RUNNING" if s.get("bot_running") else "PAUSED"
             ks_txt = "ACTIVE" if s.get("kill_switch") else "OFF"
+            wd_restarts = getattr(self.engine, "watchdog_restarts", 0)
             return (
                 "<b>Octaviq // LIVE STATUS</b>\n"
                 f"Bot: <code>{state_txt}</code> · Kill-Switch: <code>{ks_txt}</code>\n"
@@ -182,7 +184,24 @@ class TelegramCommandBot:
                 f"Equity: <b>${s.get('equity', 0):,.2f}</b> · Cash: ${s.get('cash', 0):,.2f}\n"
                 f"Daily PnL: <code>${s.get('daily_pnl', 0):+,.2f} ({s.get('daily_pnl_pct', 0):+.2f}%)</code>\n"
                 f"Total PnL: <code>${s.get('total_pnl', 0):+,.2f} ({s.get('total_pnl_pct', 0):+.2f}%)</code>\n"
-                f"Open Pos: <code>{s.get('open_positions_count', 0)}</code> · Market WS: <code>{ws_mkt}</code> · User WS: <code>{user_ws}</code>"
+                f"Open Pos: <code>{s.get('open_positions_count', 0)}</code> · Market WS: <code>{ws_mkt}</code> · User WS: <code>{user_ws}</code>\n"
+                f"Watchdog Restarts: <code>{wd_restarts}</code>"
+            )
+
+        if cmd == "/health":
+            ops = await asyncio.to_thread(self.engine.get_ops_health)
+            wd = ops.get("watchdog") or {}
+            up = int(ops.get("uptime_sec") or 0)
+            h, m = up // 3600, (up % 3600) // 60
+            ws_ok = "LIVE" if (ops.get("ws_stream") or {}).get("connected") else "POLL"
+            uws_ok = "LIVE" if (ops.get("user_ws_stream") or {}).get("connected") else "IDLE"
+            return (
+                "<b>Octaviq // 24×7 HEALTH</b>\n"
+                f"Version: <code>{ops.get('version')}</code> · Uptime: <code>{h}h {m}m</code>\n"
+                f"Heartbeat Age: <code>{ops.get('heartbeat_age_sec')}s</code> · DB: <code>{ops.get('db_size_kb')} KB</code>\n"
+                f"Watchdog Active: <code>{wd.get('active')}</code> · Restarts: <code>{wd.get('restarts', 0)}</code>\n"
+                f"Market WS: <code>{ws_ok}</code> · User WS: <code>{uws_ok}</code>\n"
+                f"Last Error: <code>{ops.get('last_error') or 'NONE'}</code>"
             )
 
         if cmd == "/positions":

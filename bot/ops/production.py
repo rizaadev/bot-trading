@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -15,6 +16,28 @@ from typing import Any
 
 _LOG = logging.getLogger(__name__)
 _BACKUP_LOCK = threading.Lock()
+_TG_BOT_TOKEN_PATH_RE = re.compile(r"(/bot)(\d+:[A-Za-z0-9_-]{8,})")
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub sensitive credential tokens from log strings."""
+    return _TG_BOT_TOKEN_PATH_RE.sub(r"\1<REDACTED>", str(text))
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Logging filter that strips Telegram bot tokens and similar secrets from log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_secrets(record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(redact_secrets(a) if isinstance(a, str) else a for a in record.args)
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (redact_secrets(v) if isinstance(v, str) else v) for k, v in record.args.items()
+                }
+        return True
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -44,6 +67,11 @@ def configure_production_logging(logs_dir: Path, json_format: bool = False, leve
         if json_format
         else logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
     )
+    redact_filter = SecretRedactingFilter()
+
+    # Silence noisy INFO HTTP client URL logs that may include bot token query/paths
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     # Avoid duplicating handlers on reload/tests & keep formatters consistent
     resolved_log = log_file.resolve()
@@ -61,10 +89,13 @@ def configure_production_logging(logs_dir: Path, json_format: bool = False, leve
             encoding="utf-8",
         )
         fh.setFormatter(formatter)
+        fh.addFilter(redact_filter)
         root.addHandler(fh)
     else:
         for h in matching_file_handlers:
             h.setFormatter(formatter)
+            if not any(isinstance(f, SecretRedactingFilter) for f in h.filters):
+                h.addFilter(redact_filter)
 
     console_handlers = [
         h
@@ -74,10 +105,13 @@ def configure_production_logging(logs_dir: Path, json_format: bool = False, leve
     if not console_handlers:
         sh = logging.StreamHandler()
         sh.setFormatter(formatter)
+        sh.addFilter(redact_filter)
         root.addHandler(sh)
     else:
         for h in console_handlers:
             h.setFormatter(formatter)
+            if not any(isinstance(f, SecretRedactingFilter) for f in h.filters):
+                h.addFilter(redact_filter)
 
     return log_file
 
