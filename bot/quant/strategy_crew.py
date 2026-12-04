@@ -13,6 +13,10 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "regimes": ["TRENDING_UP", "TRENDING_DOWN"],
         "sleeve_weight": 0.35,
         "base_size_mult": 1.00,
+        "sl_mult_factor": 1.05,
+        "tp_mult_factor": 1.25,
+        "tp1_mult_factor": 1.10,
+        "trailing_mult_factor": 1.15,
     },
     "DIP_HUNTER": {
         "id": "DIP_HUNTER",
@@ -21,6 +25,10 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "regimes": ["SIDEWAYS"],
         "sleeve_weight": 0.25,
         "base_size_mult": 0.90,
+        "sl_mult_factor": 0.85,
+        "tp_mult_factor": 0.78,
+        "tp1_mult_factor": 0.78,
+        "trailing_mult_factor": 0.80,
     },
     "BREAKOUT_MOMENTUM": {
         "id": "BREAKOUT_MOMENTUM",
@@ -29,6 +37,10 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "regimes": ["HIGH_VOLATILITY"],
         "sleeve_weight": 0.20,
         "base_size_mult": 0.75,
+        "sl_mult_factor": 1.25,
+        "tp_mult_factor": 1.35,
+        "tp1_mult_factor": 1.15,
+        "trailing_mult_factor": 1.25,
     },
     "DERIVATIVES_CONTRARIAN": {
         "id": "DERIVATIVES_CONTRARIAN",
@@ -37,8 +49,31 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "regimes": ["FUNDING_EXTREME"],
         "sleeve_weight": 0.20,
         "base_size_mult": 0.85,
+        "sl_mult_factor": 0.90,
+        "tp_mult_factor": 1.10,
+        "tp1_mult_factor": 0.90,
+        "trailing_mult_factor": 0.90,
     },
 }
+
+
+def get_crew_sl_tp_factors(strategy_id: str | None) -> dict[str, float]:
+    """Return dynamic SL/TP/TP1/Trailing ATR multiplier factors for a Crew strategy."""
+    key = str(strategy_id or "TREND_RIDER").strip().upper()
+    meta = CREW_DEFINITIONS.get(key)
+    if not meta:
+        return {
+            "sl_mult_factor": 1.0,
+            "tp_mult_factor": 1.0,
+            "tp1_mult_factor": 1.0,
+            "trailing_mult_factor": 1.0,
+        }
+    return {
+        "sl_mult_factor": float(meta["sl_mult_factor"]),
+        "tp_mult_factor": float(meta["tp_mult_factor"]),
+        "tp1_mult_factor": float(meta["tp1_mult_factor"]),
+        "trailing_mult_factor": float(meta["trailing_mult_factor"]),
+    }
 
 
 @dataclass
@@ -51,6 +86,10 @@ class CrewSelection:
     status: str  # "ACTIVE" | "THROTTLED" | "PAUSED"
     allowed: bool
     reason: str
+    sl_mult_factor: float = 1.0
+    tp_mult_factor: float = 1.0
+    tp1_mult_factor: float = 1.0
+    trailing_mult_factor: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +101,10 @@ class CrewSelection:
             "status": self.status,
             "allowed": self.allowed,
             "reason": self.reason,
+            "sl_mult_factor": round(self.sl_mult_factor, 2),
+            "tp_mult_factor": round(self.tp_mult_factor, 2),
+            "tp1_mult_factor": round(self.tp1_mult_factor, 2),
+            "trailing_mult_factor": round(self.trailing_mult_factor, 2),
         }
 
 
@@ -137,7 +180,11 @@ def select_crew_strategy(
             size_multiplier=1.0,
             status="ACTIVE",
             allowed=True,
-            reason="Crew auto-throttle nonaktif (ukuran penuh 1.0×).",
+            reason="Crew auto-throttle nonaktif (ukuran & SL/TP standar 1.0×).",
+            sl_mult_factor=1.0,
+            tp_mult_factor=1.0,
+            tp1_mult_factor=1.0,
+            trailing_mult_factor=1.0,
         )
 
     strat_trades = [
@@ -154,6 +201,10 @@ def select_crew_strategy(
         status=status,
         allowed=(status != "PAUSED"),
         reason=reason,
+        sl_mult_factor=float(meta["sl_mult_factor"]),
+        tp_mult_factor=float(meta["tp_mult_factor"]),
+        tp1_mult_factor=float(meta["tp1_mult_factor"]),
+        trailing_mult_factor=float(meta["trailing_mult_factor"]),
     )
 
 
@@ -195,6 +246,9 @@ def build_crew_overview(
                 "role": meta["role"],
                 "regimes": list(meta["regimes"]),
                 "sleeve_weight_pct": round(meta["sleeve_weight"] * 100.0, 1),
+                "sl_mult_factor": float(meta["sl_mult_factor"]),
+                "tp_mult_factor": float(meta["tp_mult_factor"]),
+                "trailing_mult_factor": float(meta["trailing_mult_factor"]),
                 "effective_size_mult": round(meta["base_size_mult"] * health_mult, 2),
                 "status": status,
                 "health_note": health_note,

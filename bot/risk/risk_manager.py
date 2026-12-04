@@ -146,6 +146,9 @@ class RiskManager:
         ai_size_multiplier: float = 1.0,
         win_prob: float | None = None,
         funding_rate: float = 0.0,
+        sl_mult_factor: float = 1.0,
+        tp_mult_factor: float = 1.0,
+        tp1_mult_factor: float = 1.0,
     ) -> PositionOrderPlan:
         """Compute ATR-sized LONG entry plan under strict risk & margin limits."""
         allowed, breaker_reason = self.check_circuit_breakers(
@@ -180,10 +183,13 @@ class RiskManager:
         lev = self._effective_leverage()
         effective_entry = market_price * (1.0 + self.params.slippage_rate)
         safe_atr = max(float(atr) if atr and atr > 0 else 0.0, effective_entry * 0.004)
-        stop_distance = max(safe_atr * self.params.atr_sl_mult, effective_entry * 0.008)
-        tp_distance = max(safe_atr * self.params.atr_tp_mult, stop_distance * 1.4)
+        sl_f = max(0.5, min(2.0, float(sl_mult_factor or 1.0)))
+        tp_f = max(0.5, min(2.0, float(tp_mult_factor or 1.0)))
+        tp1_f = max(0.5, min(2.0, float(tp1_mult_factor or 1.0)))
+        stop_distance = max(safe_atr * self.params.atr_sl_mult * sl_f, effective_entry * 0.008)
+        tp_distance = max(safe_atr * self.params.atr_tp_mult * tp_f, stop_distance * 1.2)
         tp1_distance = min(
-            max(safe_atr * self.params.atr_tp1_mult, stop_distance * 0.70),
+            max(safe_atr * self.params.atr_tp1_mult * tp1_f, stop_distance * 0.65),
             tp_distance * 0.75,
         )
 
@@ -282,6 +288,9 @@ class RiskManager:
         ai_size_multiplier: float = 1.0,
         win_prob: float | None = None,
         funding_rate: float = 0.0,
+        sl_mult_factor: float = 1.0,
+        tp_mult_factor: float = 1.0,
+        tp1_mult_factor: float = 1.0,
     ) -> PositionOrderPlan:
         """Compute ATR-sized Perpetual Futures SHORT entry plan with isolated liquidation guard."""
         allowed, breaker_reason = self.check_circuit_breakers(
@@ -316,10 +325,13 @@ class RiskManager:
         lev = max(1, min(5, int(self.params.leverage or 1)))
         effective_entry = market_price * (1.0 - self.params.slippage_rate)
         safe_atr = max(float(atr) if atr and atr > 0 else 0.0, effective_entry * 0.004)
-        stop_distance = max(safe_atr * self.params.atr_sl_mult, effective_entry * 0.008)
-        tp_distance = max(safe_atr * self.params.atr_tp_mult, stop_distance * 1.4)
+        sl_f = max(0.5, min(2.0, float(sl_mult_factor or 1.0)))
+        tp_f = max(0.5, min(2.0, float(tp_mult_factor or 1.0)))
+        tp1_f = max(0.5, min(2.0, float(tp1_mult_factor or 1.0)))
+        stop_distance = max(safe_atr * self.params.atr_sl_mult * sl_f, effective_entry * 0.008)
+        tp_distance = max(safe_atr * self.params.atr_tp_mult * tp_f, stop_distance * 1.2)
         tp1_distance = min(
-            max(safe_atr * self.params.atr_tp1_mult, stop_distance * 0.70),
+            max(safe_atr * self.params.atr_tp1_mult * tp1_f, stop_distance * 0.65),
             tp_distance * 0.75,
         )
 
@@ -487,11 +499,13 @@ class RiskManager:
         atr: float,
         side: str = "LONG",
         current_low: float | None = None,
+        trailing_mult_factor: float = 1.0,
     ) -> tuple[float, float]:
         """Advance extreme favorable price and tighten trailing stop symmetrically."""
         is_short = str(side).upper() == "SHORT"
         new_sl = float(current_stop_loss)
         safe_atr = max(float(atr) if atr and atr > 0 else 0.0, entry_price * 0.004)
+        trail_mult = self.params.trailing_stop_atr_mult * max(0.5, min(2.0, float(trailing_mult_factor or 1.0)))
 
         if is_short:
             low_px = float(current_low if current_low is not None else current_high)
@@ -500,7 +514,7 @@ class RiskManager:
             if not self.params.trailing_stop_enabled:
                 return new_sl, new_lowest
             if new_lowest <= entry_price - safe_atr:
-                candidate_sl = new_lowest + self.params.trailing_stop_atr_mult * safe_atr
+                candidate_sl = new_lowest + trail_mult * safe_atr
                 if candidate_sl < new_sl:
                     new_sl = candidate_sl
             return new_sl, new_lowest
@@ -509,7 +523,7 @@ class RiskManager:
         if not self.params.trailing_stop_enabled:
             return new_sl, new_highest
         if new_highest >= entry_price + safe_atr:
-            candidate_sl = new_highest - self.params.trailing_stop_atr_mult * safe_atr
+            candidate_sl = new_highest - trail_mult * safe_atr
             if candidate_sl > new_sl:
                 new_sl = candidate_sl
         return new_sl, new_highest

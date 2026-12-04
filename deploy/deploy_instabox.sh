@@ -18,15 +18,12 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-echo "==> [1/4] Syncing source code to ${REMOTE_DIR} on InstaBox..."
+echo "==> [1/4] Syncing source code to ${REMOTE_DIR} on InstaBox (preserving .venv, data/, .env, .git)..."
 tar -C "${PROJECT_ROOT}" \
-  --exclude='.venv' \
-  --exclude='data' \
-  --exclude='.env' \
-  --exclude='.git' \
   --exclude='__pycache__' \
+  --exclude='*.pyc' \
   --exclude='.pytest_cache' \
-  -czf - . | ssh -p "${INSTABOX_PORT}" -o StrictHostKeyChecking=no "${INSTABOX_SSH}" \
+  -czf - bot web deploy docs tests README.md requirements.txt pyproject.toml .env.example | ssh -p "${INSTABOX_PORT}" -o StrictHostKeyChecking=no "${INSTABOX_SSH}" \
     "mkdir -p '${REMOTE_DIR}' && tar -xzf - -C '${REMOTE_DIR}'"
 
 echo "==> [2/4] Updating Python virtualenv via uv on InstaBox..."

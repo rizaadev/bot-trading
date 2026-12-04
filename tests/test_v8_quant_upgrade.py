@@ -344,3 +344,116 @@ def test_api_v73_orderbook_telemetry_settings_and_ui(tmp_path):
         assert saved["kelly_fraction"] == pytest.approx(0.30)
         assert saved["whipsaw_sl_limit"] == 3
         assert saved["vetting_min_depth_usd"] == pytest.approx(30000.0)
+
+
+def test_ws_stream_sticky_provider_and_cooldown():
+    import time
+    from bot.data.ws_stream import ExchangeWebSocketStream
+
+    ws = ExchangeWebSocketStream(exchange_id="binance", symbols=["BTC/USDT"])
+    assert ws._ordered_providers() == ["binance", "bybit", "okx"]
+
+    # Simulate binance geo-block cooldown + bybit succeeding
+    ws._provider_cooldown_until["binance"] = time.time() + 600.0
+    ws._last_good_provider = "bybit"
+    ordered = ws._ordered_providers()
+    assert ordered[0] == "bybit"
+    assert ordered[-1] == "binance"
+
+
+def test_crew_dynamic_sl_tp_and_backtester_v73_integration(tmp_path):
+    from bot.engine.backtester import run_walk_forward_backtest
+    from bot.ml.model import SignalModelManager
+    from bot.quant import get_crew_sl_tp_factors
+
+    trend_f = get_crew_sl_tp_factors("TREND_RIDER")
+    dip_f = get_crew_sl_tp_factors("DIP_HUNTER")
+    assert trend_f["tp_mult_factor"] > dip_f["tp_mult_factor"]
+    assert trend_f["trailing_mult_factor"] > dip_f["trailing_mult_factor"]
+
+    rm = RiskManager(RiskParams(atr_sl_mult=2.0, atr_tp_mult=3.0))
+    plan_trend = rm.plan_long_entry(
+        symbol="BTC/USDT",
+        market_price=50000.0,
+        atr=500.0,
+        cash=10000.0,
+        equity=10000.0,
+        peak_equity=10000.0,
+        day_start_equity=10000.0,
+        open_positions_count=0,
+        sl_mult_factor=trend_f["sl_mult_factor"],
+        tp_mult_factor=trend_f["tp_mult_factor"],
+    )
+    plan_dip = rm.plan_long_entry(
+        symbol="BTC/USDT",
+        market_price=50000.0,
+        atr=500.0,
+        cash=10000.0,
+        equity=10000.0,
+        peak_equity=10000.0,
+        day_start_equity=10000.0,
+        open_positions_count=0,
+        sl_mult_factor=dip_f["sl_mult_factor"],
+        tp_mult_factor=dip_f["tp_mult_factor"],
+    )
+    assert plan_trend.approved and plan_dip.approved
+    assert plan_trend.take_profit > plan_dip.take_profit
+
+    df = generate_synthetic_ohlcv(bars=320, start_price=65000.0, timeframe="1h", seed=77)
+    mgr = SignalModelManager(models_dir=tmp_path / "models", enable_ensemble_xgb=False)
+    rep = run_walk_forward_backtest(
+        model_manager=mgr,
+        symbol="BTC/USDT",
+        timeframe="1h",
+        ohlcv_df=df,
+        initial_capital=10000.0,
+        n_splits=3,
+        enable_regime_switching=True,
+        enable_ev_gate=True,
+        enable_kelly_sizing=True,
+        enable_strategy_crew=True,
+        enable_bayesian_fusion=True,
+    )
+    d = rep.to_dict()
+    assert d["strategy_crew_enabled"] is True
+    assert d["ev_gate_enabled"] is True
+    assert d["kelly_sizing_enabled"] is True
+    assert d["bayesian_fusion_enabled"] is True
+    assert isinstance(d["strategy_breakdown"], list)
+    assert isinstance(d["ev_blocked_count"], int)
+
+
+@pytest.mark.asyncio
+async def test_telemetry_sqlite_persistence_and_telegram_v73_commands(tmp_path):
+    from bot.notifications.telegram_bot import TelegramCommandBot
+
+    cfg = BotConfig(data_dir=tmp_path / "persist_data", auth_enabled=False)
+    app1 = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    eng1 = app1.state.engine
+    eng1.funnel_tracker.begin_cycle()
+    eng1.funnel_tracker.record_stage("scanned", 3)
+    eng1.funnel_tracker.record_stage("ml_signal", 1)
+    eng1.funnel_tracker.record_rejection("EV_GATE_BLOCKED")
+    eng1.pipeline_tracker.update("VETTING", "OK", "BTC/USDT", "spread 0.02%")
+    eng1._persist_quant_telemetry()
+
+    # Boot a brand-new app instance on the same SQLite DB -> telemetry must survive restart
+    app2 = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    eng2 = app2.state.engine
+    f2 = eng2.funnel_tracker.to_dict()
+    assert f2["cycles_count"] == 1
+    assert f2["rejections"]["EV_GATE_BLOCKED"] == 1
+    p2 = {x["id"]: x for x in eng2.pipeline_tracker.to_list()}
+    assert p2["VETTING"]["status"] == "OK"
+
+    # Verify Telegram v7.3 commands (/crew, /funnel, /status)
+    tg = TelegramCommandBot(bot_token="fake", allowed_chat_id="12345", enabled=True, engine=eng2)
+    reply_crew = await tg.handle_text_command("12345", "/crew")
+    assert reply_crew is not None and "STRATEGY CREW" in reply_crew and "Trend Rider" in reply_crew
+
+    reply_funnel = await tg.handle_text_command("12345", "/funnel")
+    assert reply_funnel is not None and "DECISION FUNNEL" in reply_funnel and "EV_GATE_BLOCKED=1" in reply_funnel
+
+    reply_status = await tg.handle_text_command("12345", "/status")
+    assert reply_status is not None and "ACTIVE" in reply_status
+

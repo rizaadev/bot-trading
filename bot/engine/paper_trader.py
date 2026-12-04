@@ -37,6 +37,7 @@ from bot.quant import (
     compute_watchlist_correlation_matrix,
     evaluate_ev_and_kelly,
     evaluate_pre_trade_vetting,
+    get_crew_sl_tp_factors,
     select_crew_strategy,
 )
 from bot.risk.risk_manager import RiskManager, RiskParams
@@ -166,6 +167,12 @@ class PaperTradingEngine:
         self._last_ohlcv_cache: dict[str, Any] = {}
         self.funnel_tracker = DecisionFunnelTracker()
         self.pipeline_tracker = PipelineStatusTracker()
+        try:
+            persisted_qt = self.db.get_quant_telemetry_state()
+            self.funnel_tracker.load_state(persisted_qt.get("funnel"))
+            self.pipeline_tracker.load_state(persisted_qt.get("pipeline"))
+        except Exception:  # noqa: BLE001
+            logger.debug("Skipping initial quant telemetry hydration", exc_info=True)
         self.last_prices: dict[str, float] = {}
         self.last_price_timestamps: dict[str, float] = {}
         self.stale_data_symbols: list[str] = []
@@ -1001,6 +1008,11 @@ class PaperTradingEngine:
                 trade_info = self._close_position_sync(pos, pos["take_profit"], "TAKE_PROFIT")
                 events.append({"symbol": sym, "action": "TAKE_PROFIT", "trade": trade_info})
             else:
+                trail_f = (
+                    get_crew_sl_tp_factors(pos.get("strategy_id")).get("trailing_mult_factor", 1.0)
+                    if self.config.enable_strategy_crew
+                    else 1.0
+                )
                 new_sl, new_extreme = self.risk_manager.update_trailing_stop(
                     entry_price=pos["entry_price"],
                     current_stop_loss=pos["stop_loss"],
@@ -1009,6 +1021,7 @@ class PaperTradingEngine:
                     atr=latest_atr,
                     side=pos_side,
                     current_low=bar_low,
+                    trailing_mult_factor=trail_f,
                 )
                 sl_tightened = (new_sl < pos["stop_loss"]) if pos_side == "SHORT" else (new_sl > pos["stop_loss"])
                 extreme_improved = (
@@ -1139,8 +1152,8 @@ class PaperTradingEngine:
             preview_side = "SHORT" if (eff_signal == "SELL" and self.config.market_type == "futures") else "LONG"
             preview_win_p = (1.0 - eff_prob_up) if preview_side == "SHORT" else eff_prob_up
             safe_atr = max(float(ml_snap.atr or 0.0), live_price * 0.004)
-            stop_dist = max(safe_atr * self.risk_manager.params.atr_sl_mult, live_price * 0.008)
-            tp_dist = max(safe_atr * self.risk_manager.params.atr_tp_mult, stop_dist * 1.4)
+            stop_dist = max(safe_atr * self.risk_manager.params.atr_sl_mult * crew_sel.sl_mult_factor, live_price * 0.008)
+            tp_dist = max(safe_atr * self.risk_manager.params.atr_tp_mult * crew_sel.tp_mult_factor, stop_dist * 1.2)
             preview_sl = (live_price + stop_dist) if preview_side == "SHORT" else max(live_price - stop_dist, live_price * 0.5)
             preview_tp = max(live_price - tp_dist, live_price * 0.05) if preview_side == "SHORT" else (live_price + tp_dist)
             ev_preview = evaluate_ev_and_kelly(
@@ -1426,6 +1439,9 @@ class PaperTradingEngine:
                     ai_size_multiplier=combined_mult,
                     win_prob=side_win_prob,
                     funding_rate=float((deriv_snap or {}).get("funding_rate") or 0.0),
+                    sl_mult_factor=crew_sel.sl_mult_factor,
+                    tp_mult_factor=crew_sel.tp_mult_factor,
+                    tp1_mult_factor=crew_sel.tp1_mult_factor,
                 )
                 if plan.approved:
                     self.funnel_tracker.record_stage("risk_pass")
@@ -1608,6 +1624,7 @@ class PaperTradingEngine:
             positions_value=positions_value,
             drawdown_pct=dd_pct,
         )
+        self._persist_quant_telemetry()
         self.last_cycle_at = utc_now_iso()
 
         return {
@@ -1733,6 +1750,7 @@ class PaperTradingEngine:
         self.pipeline_tracker.update("VETTING", "OK" if vet_preview.passed else "WARN", sym, vet_preview.summary)
         self.pipeline_tracker.update("EV_KELLY", "OK" if ev_preview.approved else "WARN", sym, f"EV {ev_preview.expected_value_pct * 100:+.2f}%")
         self.pipeline_tracker.update("AI_VALIDATOR", "OK" if env.result.decision != "VETO" else "BLOCKED", sym, f"{env.result.decision} ({env.source})")
+        self._persist_quant_telemetry()
         self.latest_scans[sym] = {
             "symbol": sym,
             "timeframe": tf,
@@ -2055,6 +2073,15 @@ class PaperTradingEngine:
             for p in positions
         )
         return float(cash) + float(pos_val)
+
+    def _persist_quant_telemetry(self) -> None:
+        try:
+            self.db.save_quant_telemetry_state(
+                self.funnel_tracker.export_state(),
+                self.pipeline_tracker.export_state(),
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Failed persisting quant telemetry state", exc_info=True)
 
     def get_orderbook_snapshot(self, symbol: str, depth: int = 10) -> dict[str, Any]:
         """Fetch live (or deterministic fallback) order book snapshot and cache it."""

@@ -155,10 +155,12 @@ class TelegramCommandBot:
             summary = await asyncio.to_thread(self.engine.get_portfolio_summary, False)
             state_txt = "RUNNING" if summary.get("bot_running") else "PAUSED"
             return (
-                "<b>Octaviq v7.1 // Remote Control</b>\n"
+                "<b>Octaviq v7.3 // Remote Control</b>\n"
                 f"Status: <code>{state_txt}</code> · Mode: <code>{summary.get('mode')}</code>\n\n"
                 "<b>Perintah Tersedia:</b>\n"
-                "• <code>/status</code> — Ringkasan ekuitas, mode, WS &amp; risk\n"
+                "• <code>/status</code> — Ringkasan ekuitas, milestone, WS &amp; risk\n"
+                "• <code>/crew</code> — Status &amp; PnL 4 Strategy Crew v7.3\n"
+                "• <code>/funnel</code> — Statistik Decision Funnel &amp; penolakan\n"
                 "• <code>/health</code> — Watchdog 24×7, heartbeat, DB &amp; konektivitas\n"
                 "• <code>/positions</code> — Daftar posisi terbuka + uPnL\n"
                 "• <code>/pnl</code> — Win rate, Profit Factor, Realized PnL\n"
@@ -172,21 +174,58 @@ class TelegramCommandBot:
 
         if cmd == "/status":
             s = await asyncio.to_thread(self.engine.get_portfolio_summary, False)
-            ws_mkt = "ON" if s.get("ws_feed_connected") else "POLL"
+            ws_mkt = f"ON ({s.get('ws_feed_provider', '').upper()})" if s.get("ws_feed_connected") else "POLL"
             user_ws = "LIVE" if (s.get("user_ws_stream") or {}).get("connected") else "IDLE"
             state_txt = "RUNNING" if s.get("bot_running") else "PAUSED"
             ks_txt = "ACTIVE" if s.get("kill_switch") else "OFF"
             wd_restarts = getattr(self.engine, "watchdog_restarts", 0)
+            qt = s.get("quant_telemetry") or {}
+            ms = qt.get("equity_milestones") or {}
+            crew = qt.get("strategy_crew") or []
+            active_crew = sum(1 for c in crew if c.get("status") == "ACTIVE")
+            mult_txt = f"{float(ms.get('current_multiple', 1.0)):.2f}x → {ms.get('next_target_multiple', 1.05)}x"
             return (
-                "<b>Octaviq // LIVE STATUS</b>\n"
+                "<b>Octaviq v7.3 // LIVE STATUS</b>\n"
                 f"Bot: <code>{state_txt}</code> · Kill-Switch: <code>{ks_txt}</code>\n"
                 f"Mode: <code>{s.get('mode')}</code> ({str(s.get('market_type', 'spot')).upper()})\n"
-                f"Equity: <b>${s.get('equity', 0):,.2f}</b> · Cash: ${s.get('cash', 0):,.2f}\n"
+                f"Equity: <b>${s.get('equity', 0):,.2f}</b> ({mult_txt}) · Cash: ${s.get('cash', 0):,.2f}\n"
                 f"Daily PnL: <code>${s.get('daily_pnl', 0):+,.2f} ({s.get('daily_pnl_pct', 0):+.2f}%)</code>\n"
                 f"Total PnL: <code>${s.get('total_pnl', 0):+,.2f} ({s.get('total_pnl_pct', 0):+.2f}%)</code>\n"
-                f"Open Pos: <code>{s.get('open_positions_count', 0)}</code> · Market WS: <code>{ws_mkt}</code> · User WS: <code>{user_ws}</code>\n"
-                f"Watchdog Restarts: <code>{wd_restarts}</code>"
+                f"Open Pos: <code>{s.get('open_positions_count', 0)}</code> · Crew: <code>{active_crew}/{len(crew) or 4} ACTIVE</code>\n"
+                f"Market WS: <code>{ws_mkt}</code> · User WS: <code>{user_ws}</code> · WD: <code>{wd_restarts}</code>"
             )
+
+        if cmd == "/crew":
+            s = await asyncio.to_thread(self.engine.get_portfolio_summary, False)
+            crew = (s.get("quant_telemetry") or {}).get("strategy_crew") or []
+            if not crew:
+                return "<b>Octaviq // STRATEGY CREW</b>\nData Strategy Crew belum tersedia."
+            lines = ["<b>Octaviq v7.3 // STRATEGY CREW</b>"]
+            for c in crew:
+                pnl = float(c.get("total_pnl", 0.0))
+                hold = ", ".join(c.get("holding_symbols") or []) or "idle"
+                lines.append(
+                    f"• <b>{c['name']}</b> [<code>{c['status']}</code> · {c['sleeve_weight_pct']}%]\n"
+                    f"  Trades: <code>{c['trades']}</code> · WR: <code>{c['win_rate_pct']}%</code> · PnL: <code>${pnl:+,.2f}</code>\n"
+                    f"  SL×{c.get('sl_mult_factor', 1.0)} TP×{c.get('tp_mult_factor', 1.0)} · Hold: <code>{hold}</code>"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/funnel":
+            s = await asyncio.to_thread(self.engine.get_portfolio_summary, False)
+            fn = (s.get("quant_telemetry") or {}).get("funnel") or {}
+            stages = fn.get("stages") or []
+            lines = [
+                f"<b>Octaviq v7.3 // DECISION FUNNEL</b>",
+                f"Siklus: <code>{fn.get('cycles_count', 0)}</code> · Pass Rate: <code>{fn.get('pass_rate_pct', 0):.2f}%</code>",
+            ]
+            for st in stages:
+                lines.append(f"• {st['label']}: <b>{st['session']}</b> (siklus terakhir: {st['last_cycle']})")
+            rejs = fn.get("rejections") or {}
+            if rejs:
+                top_rej = ", ".join(f"{k}={v}" for k, v in list(rejs.items())[:5])
+                lines.append(f"\nPenolakan: <code>{top_rej}</code>")
+            return "\n".join(lines)
 
         if cmd == "/health":
             ops = await asyncio.to_thread(self.engine.get_ops_health)

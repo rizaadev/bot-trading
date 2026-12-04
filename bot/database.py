@@ -198,6 +198,13 @@ class Database:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS quant_telemetry_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    funnel_json TEXT NOT NULL DEFAULT '{}',
+                    pipeline_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
             # Safe migrations for pre-existing v1/v2/v3 databases
@@ -298,6 +305,7 @@ class Database:
             conn.execute("DELETE FROM equity_snapshots")
             conn.execute("DELETE FROM ai_logs")
             conn.execute("DELETE FROM prediction_outcomes")
+            conn.execute("DELETE FROM quant_telemetry_state")
             conn.execute(
                 """
                 UPDATE account_state
@@ -851,6 +859,42 @@ class Database:
             except json.JSONDecodeError:
                 out[row["key"]] = row["value"]
         return out
+
+    # ---------------- Quant Telemetry Persistence (v7.3) ----------------
+
+    def save_quant_telemetry_state(
+        self, funnel_state: dict[str, Any], pipeline_state: dict[str, Any]
+    ) -> None:
+        now = utc_now_iso()
+        f_json = json.dumps(funnel_state or {}, ensure_ascii=False)
+        p_json = json.dumps(pipeline_state or {}, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO quant_telemetry_state (id, funnel_json, pipeline_json, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    funnel_json = excluded.funnel_json,
+                    pipeline_json = excluded.pipeline_json,
+                    updated_at = excluded.updated_at
+                """,
+                (f_json, p_json, now),
+            )
+
+    def get_quant_telemetry_state(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM quant_telemetry_state WHERE id = 1").fetchone()
+        if row is None:
+            return {"funnel": {}, "pipeline": {}, "updated_at": ""}
+        try:
+            funnel = json.loads(row["funnel_json"] or "{}")
+        except json.JSONDecodeError:
+            funnel = {}
+        try:
+            pipeline = json.loads(row["pipeline_json"] or "{}")
+        except json.JSONDecodeError:
+            pipeline = {}
+        return {"funnel": funnel, "pipeline": pipeline, "updated_at": str(row["updated_at"] or "")}
 
     def set_runtime_settings(self, values: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:

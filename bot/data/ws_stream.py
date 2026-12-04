@@ -47,6 +47,8 @@ class ExchangeWebSocketStream:
 
         self.connected: bool = False
         self.active_provider: str = self.exchange_id
+        self._last_good_provider: str | None = None
+        self._provider_cooldown_until: dict[str, float] = {}
         self.last_tick_at: float = 0.0
         self.tick_count: int = 0
         self.last_error: str | None = None
@@ -97,19 +99,33 @@ class ExchangeWebSocketStream:
             "last_error": self.last_error,
         }
 
+    def _ordered_providers(self) -> list[str]:
+        """Prioritize last known healthy provider and deprioritize geo-blocked/failing ones."""
+        if self.exchange_id == "okx":
+            base = ["okx", "bybit", "binance"]
+        elif self.exchange_id == "bybit":
+            base = ["bybit", "okx", "binance"]
+        else:
+            base = ["binance", "bybit", "okx"]
+
+        if self._last_good_provider in base:
+            base.remove(self._last_good_provider)
+            base.insert(0, self._last_good_provider)
+
+        now = time.time()
+        healthy = [p for p in base if now >= self._provider_cooldown_until.get(p, 0.0)]
+        cooled = [p for p in base if now < self._provider_cooldown_until.get(p, 0.0)]
+        return healthy + cooled
+
     async def _run_loop(self) -> None:
         backoff = 2.0
         while not self._stop_event.is_set():
             self._reconnect_event.clear()
-            if self.exchange_id == "okx":
-                providers = ["okx", "binance", "bybit"]
-            elif self.exchange_id == "bybit":
-                providers = ["bybit", "okx", "binance"]
-            else:
-                providers = ["binance", "okx", "bybit"]
+            providers = self._ordered_providers()
             for provider in providers:
                 if self._stop_event.is_set():
                     return
+                ticks_before = self.tick_count
                 try:
                     self.active_provider = provider
                     if provider == "binance":
@@ -126,7 +142,12 @@ class ExchangeWebSocketStream:
                 except Exception as exc:  # noqa: BLE001
                     self.connected = False
                     self.last_error = f"{provider}: {exc}"
-                    logger.debug("WS stream %s disconnected: %s", provider, exc)
+                    if self.tick_count == ticks_before:
+                        # Failed before streaming a single tick (likely geo-block/451/firewall) -> cool down 10m
+                        self._provider_cooldown_until[provider] = time.time() + 600.0
+                        logger.warning("WS provider %s failed handshake (%s); cooling down 10m", provider, exc)
+                    else:
+                        logger.info("WS stream %s disconnected after ticks (%s); reconnecting", provider, exc)
 
             if not self._stop_event.is_set() and not self._reconnect_event.is_set():
                 try:
@@ -138,7 +159,7 @@ class ExchangeWebSocketStream:
     async def _consume_binance(self) -> None:
         streams = "/".join(_to_binance_stream(s) for s in self.symbols)
         url = f"wss://stream.binance.com:9443/stream?streams={streams}"
-        async with websockets.connect(url, ping_interval=20, ping_timeout=15, open_timeout=10) as ws:
+        async with websockets.connect(url, ping_interval=20, ping_timeout=15, open_timeout=6) as ws:
             self.connected = True
             self.last_error = None
             logger.info("Connected Binance Spot WebSocket stream (%d symbols)", len(self.symbols))
@@ -163,7 +184,7 @@ class ExchangeWebSocketStream:
     async def _consume_bybit(self) -> None:
         url = "wss://stream.bybit.com/v5/public/spot"
         args = [f"tickers.{s.replace('/', '').upper()}" for s in self.symbols]
-        async with websockets.connect(url, ping_interval=20, ping_timeout=15, open_timeout=10) as ws:
+        async with websockets.connect(url, ping_interval=20, ping_timeout=15, open_timeout=6) as ws:
             await ws.send(json.dumps({"op": "subscribe", "args": args}))
             self.connected = True
             self.last_error = None
@@ -191,7 +212,7 @@ class ExchangeWebSocketStream:
     async def _consume_okx(self) -> None:
         url = "wss://ws.okx.com:8443/ws/v5/public"
         args = [{"channel": "tickers", "instId": s.replace("/", "-").upper()} for s in self.symbols]
-        async with websockets.connect(url, ping_interval=20, ping_timeout=15, open_timeout=10) as ws:
+        async with websockets.connect(url, ping_interval=20, ping_timeout=15, open_timeout=6) as ws:
             await ws.send(json.dumps({"op": "subscribe", "args": args}))
             self.connected = True
             self.last_error = None
@@ -221,6 +242,8 @@ class ExchangeWebSocketStream:
 
     async def _handle_price(self, symbol: str, price: float, change_24h_pct: float | None) -> None:
         now = time.time()
+        self._last_good_provider = self.active_provider
+        self._provider_cooldown_until.pop(self.active_provider, None)
         self.last_tick_at = now
         self.tick_count += 1
         self.latest_quotes[symbol] = {

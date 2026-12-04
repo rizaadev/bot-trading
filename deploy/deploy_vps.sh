@@ -1,30 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploy Octaviq v7.1 to VPS via SSH + PM2 on port 8100
+# Deploy Octaviq v7.3 to VPS via SSH + PM2 on port 8100
 # Note: Port 8000 may be occupied on shared VPS hosts, so PM2 defaults to 127.0.0.1:8100.
 
 VPS_HOST="${VPS_HOST:-vps}"
-REMOTE_DIR="${REMOTE_DIR:-~/aegisai-bot}"
+REMOTE_DIR="${REMOTE_DIR:-~/octaviq-bot}"
 BOT_PORT="${BOT_PORT:-8100}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 echo "==> [1/4] Checking VPS port ${BOT_PORT} & preparing ${REMOTE_DIR}..."
-ssh "${VPS_HOST}" "mkdir -p ${REMOTE_DIR} && if ss -tln | grep -q ':${BOT_PORT} '; then echo 'WARN: Port ${BOT_PORT} is already in use'; fi"
+ssh "${VPS_HOST}" "mkdir -p ${REMOTE_DIR} && if ss -tln | grep -q ':${BOT_PORT} '; then echo 'INFO: Port ${BOT_PORT} is currently listening'; fi"
 
-echo "==> [2/4] Syncing source code to ${VPS_HOST}:${REMOTE_DIR} (excluding .venv, data, .env, .git)..."
+echo "==> [2/4] Syncing source code to ${VPS_HOST}:${REMOTE_DIR} (preserving .venv, data/, .env, .git)..."
 tar -C "${PROJECT_ROOT}" \
-  --exclude='.venv' \
-  --exclude='data' \
-  --exclude='.env' \
-  --exclude='.git' \
   --exclude='__pycache__' \
+  --exclude='*.pyc' \
   --exclude='.pytest_cache' \
-  -czf - . | ssh "${VPS_HOST}" "tar -xzf - -C ${REMOTE_DIR}"
+  -czf - bot web deploy docs tests README.md requirements.txt pyproject.toml .env.example | ssh "${VPS_HOST}" "tar -xzf - -C ${REMOTE_DIR}"
 
-echo "==> [3/4] Installing Python 3.12 virtualenv & dependencies on VPS..."
+echo "==> [3/4] Updating Python virtualenv & dependencies on VPS..."
 ssh "${VPS_HOST}" bash -s <<EOF
 set -euo pipefail
 cd ${REMOTE_DIR}
@@ -41,7 +38,10 @@ set -euo pipefail
 cd ${REMOTE_DIR}
 pm2 startOrReload deploy/ecosystem.config.cjs --update-env
 pm2 save
-pm2 status octaviq-bot
+sleep 5
+pm2 status octaviq-bot --no-color
+curl -fsS http://127.0.0.1:${BOT_PORT}/api/health
+echo ""
 EOF
 
 echo ""

@@ -11,6 +11,7 @@ import pandas as pd
 
 from bot.ml.model import SignalModelManager
 from bot.ml.regime import blend_signal_with_regime
+from bot.quant import bayesian_fuse_probability, select_crew_strategy
 from bot.risk.risk_manager import RiskManager, RiskParams
 
 BARS_PER_YEAR: dict[str, float] = {
@@ -152,6 +153,7 @@ def _close_trade_dict(
         "realized_pnl_pct": round(pnl_pct, 2),
         "reason": reason,
         "regime": pos.get("regime", "SIDEWAYS"),
+        "strategy_id": pos.get("strategy_id", "TREND_RIDER"),
         "opened_at": pos["opened_at"],
         "closed_at": _ms_to_iso(ts_ms),
         "entry_time": pos["entry_time"],
@@ -170,12 +172,24 @@ def run_portfolio_backtest(
     risk_params: RiskParams | None = None,
     n_splits: int = 5,
     enable_regime_switching: bool | None = None,
+    enable_ev_gate: bool = False,
+    enable_kelly_sizing: bool = False,
+    enable_strategy_crew: bool = False,
+    enable_bayesian_fusion: bool = False,
 ) -> dict[str, Any]:
     """Simulate a shared-capital multi-asset portfolio strictly out-of-sample."""
     if not symbol_dfs:
         raise ValueError("Minimal 1 simbol diperlukan untuk Portfolio Backtest.")
 
-    risk = RiskManager(risk_params or RiskParams())
+    base_rp = risk_params or RiskParams()
+    risk = RiskManager(
+        replace(
+            base_rp,
+            enable_ev_gate=bool(enable_ev_gate),
+            enable_kelly_sizing=bool(enable_kelly_sizing),
+        )
+    )
+    apply_ev_kelly = bool(enable_ev_gate or enable_kelly_sizing)
     buy_thr = buy_prob_threshold if buy_prob_threshold is not None else model_manager.buy_prob_threshold
     sell_thr = sell_prob_threshold if sell_prob_threshold is not None else model_manager.sell_prob_threshold
     use_regime = (
@@ -338,6 +352,11 @@ def run_portfolio_backtest(
                     open_positions_count=len(positions),
                     kill_switch=False,
                     ai_size_multiplier=cand["size_mult"],
+                    win_prob=cand["prob"] if apply_ev_kelly else None,
+                    funding_rate=cand.get("funding_rate", 0.0),
+                    sl_mult_factor=cand.get("sl_mult_factor", 1.0),
+                    tp_mult_factor=cand.get("tp_mult_factor", 1.0),
+                    tp1_mult_factor=cand.get("tp1_mult_factor", 1.0),
                 )
                 if plan.approved:
                     cash -= plan.margin_required + plan.fee
@@ -357,6 +376,8 @@ def run_portfolio_backtest(
                         "opened_at": _ms_to_iso(int(ts_ms)),
                         "entry_time": int(ts_ms) // 1000,
                         "regime": cand["regime"],
+                        "strategy_id": cand.get("strategy_id", "TREND_RIDER"),
+                        "trailing_mult_factor": cand.get("trailing_mult_factor", 1.0),
                     }
             pending_buys.clear()
 
@@ -469,6 +490,7 @@ def run_portfolio_backtest(
                 highest_price=pos["highest_price"],
                 current_high=bar_high,
                 atr=bar_atr,
+                trailing_mult_factor=float(pos.get("trailing_mult_factor", 1.0)),
             )
             pos["stop_loss"] = new_sl
             pos["highest_price"] = new_high
@@ -528,25 +550,56 @@ def run_portfolio_backtest(
                 p_up = row.get("oos_prob", np.nan)
                 if pd.isna(p_up):
                     continue
+                row_dict = row.to_dict()
+                bar_deriv = {
+                    "funding_rate": float(row_dict["funding_rate"])
+                    if "funding_rate" in row_dict and pd.notna(row_dict["funding_rate"])
+                    else 0.0,
+                    "oi_change_24h": float(row_dict["oi_change_24h"])
+                    if "oi_change_24h" in row_dict and pd.notna(row_dict["oi_change_24h"])
+                    else 0.0,
+                    "fear_greed_index": float(row_dict["fear_greed"])
+                    if "fear_greed" in row_dict and pd.notna(row_dict["fear_greed"])
+                    else 50.0,
+                }
                 if use_regime:
                     reg = blend_signal_with_regime(
                         ml_prob=float(p_up),
-                        row=row.to_dict(),
+                        row=row_dict,
                         base_buy_threshold=buy_thr,
                         base_sell_threshold=sell_thr,
                         enable_regime_switching=True,
                     )
-                    sig = reg.signal
+                    score_prob = reg.blended_prob
+                    eff_buy_t = reg.effective_buy_threshold
+                    eff_sell_t = reg.effective_sell_threshold
                     size_mult = reg.regime_size_factor
                     reg_label = reg.regime
-                    score_prob = reg.blended_prob
                 else:
                     score_prob = float(p_up)
-                    sig = "BUY" if score_prob >= buy_thr else ("SELL" if score_prob <= sell_thr else "HOLD")
+                    eff_buy_t = buy_thr
+                    eff_sell_t = sell_thr
                     size_mult = 1.0
                     reg_label = "ENSEMBLE_ONLY"
 
+                if enable_bayesian_fusion:
+                    b_res = bayesian_fuse_probability(
+                        prior_prob=score_prob, derivatives=bar_deriv, enabled=True
+                    )
+                    score_prob = b_res.posterior_prob
+
+                sig = "BUY" if score_prob >= eff_buy_t else ("SELL" if score_prob <= eff_sell_t else "HOLD")
+
                 if sym_u not in positions and sig == "BUY":
+                    crew_sel = select_crew_strategy(
+                        regime=reg_label,
+                        signal=sig,
+                        derivatives=bar_deriv,
+                        all_trades=list(reversed(trades)),
+                        enabled=enable_strategy_crew,
+                    )
+                    if enable_strategy_crew and not crew_sel.allowed:
+                        continue
                     bar_atr = (
                         float(row["atr_14"])
                         if "atr_14" in row and pd.notna(row["atr_14"])
@@ -557,8 +610,14 @@ def run_portfolio_backtest(
                             "symbol": sym_u,
                             "prob": score_prob,
                             "atr": bar_atr,
-                            "size_mult": size_mult,
+                            "size_mult": size_mult * (crew_sel.size_multiplier if enable_strategy_crew else 1.0),
                             "regime": reg_label,
+                            "strategy_id": crew_sel.strategy_id,
+                            "sl_mult_factor": crew_sel.sl_mult_factor if enable_strategy_crew else 1.0,
+                            "tp_mult_factor": crew_sel.tp_mult_factor if enable_strategy_crew else 1.0,
+                            "tp1_mult_factor": crew_sel.tp1_mult_factor if enable_strategy_crew else 1.0,
+                            "trailing_mult_factor": crew_sel.trailing_mult_factor if enable_strategy_crew else 1.0,
+                            "funding_rate": bar_deriv["funding_rate"],
                         }
                     )
                 elif sym_u in positions and sig == "SELL":
@@ -641,6 +700,10 @@ def run_walk_forward_optimizer(
     base_risk_params: RiskParams | None = None,
     enable_regime_switching: bool | None = None,
     n_splits: int = 5,
+    enable_ev_gate: bool = False,
+    enable_kelly_sizing: bool = False,
+    enable_strategy_crew: bool = False,
+    enable_bayesian_fusion: bool = False,
 ) -> dict[str, Any]:
     """Optimize risk/threshold hyperparameters on OOS optimization slice & validate on unseen holdout."""
     from bot.engine.backtester import simulate_oos_backtest
@@ -702,6 +765,10 @@ def run_walk_forward_optimizer(
                         risk_params=rp,
                         enable_regime_switching=use_regime,
                         allow_short=bool(base.market_type == "futures" and base.enable_short_selling),
+                        enable_ev_gate=enable_ev_gate,
+                        enable_kelly_sizing=enable_kelly_sizing,
+                        enable_strategy_crew=enable_strategy_crew,
+                        enable_bayesian_fusion=enable_bayesian_fusion,
                     )
                     calmar_like = rep.total_return_pct / max(rep.max_drawdown_pct, 2.0)
                     trade_penalty = 2.0 if rep.total_trades < 4 else 0.0
@@ -743,6 +810,10 @@ def run_walk_forward_optimizer(
         risk_params=best_rp,
         enable_regime_switching=use_regime,
         allow_short=bool(base.market_type == "futures" and base.enable_short_selling),
+        enable_ev_gate=enable_ev_gate,
+        enable_kelly_sizing=enable_kelly_sizing,
+        enable_strategy_crew=enable_strategy_crew,
+        enable_bayesian_fusion=enable_bayesian_fusion,
     )
 
     gen_warning = bool(

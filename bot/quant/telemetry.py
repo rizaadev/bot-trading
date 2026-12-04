@@ -53,6 +53,29 @@ class DecisionFunnelTracker:
         self.rejections[key] = self.rejections.get(key, 0) + 1
         self.last_updated_at = _now_iso()
 
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "cycles_count": self.cycles_count,
+            "last_cycle": dict(self.last_cycle),
+            "session": dict(self.session),
+            "rejections": dict(self.rejections),
+            "last_updated_at": self.last_updated_at,
+        }
+
+    def load_state(self, data: dict[str, Any] | None) -> None:
+        if not isinstance(data, dict) or not data:
+            return
+        self.cycles_count = max(0, int(data.get("cycles_count") or 0))
+        raw_last = data.get("last_cycle") or {}
+        raw_sess = data.get("session") or {}
+        for k, _ in FUNNEL_STAGES:
+            self.last_cycle[k] = max(0, int(raw_last.get(k) or 0))
+            self.session[k] = max(0, int(raw_sess.get(k) or 0))
+        raw_rej = data.get("rejections") or {}
+        if isinstance(raw_rej, dict):
+            self.rejections = {str(k).upper(): max(0, int(v)) for k, v in raw_rej.items() if int(v or 0) > 0}
+        self.last_updated_at = data.get("last_updated_at") or self.last_updated_at
+
     def to_dict(self) -> dict[str, Any]:
         scanned_sess = max(self.session["scanned"], 0)
         exec_sess = self.session["executed"]
@@ -112,6 +135,24 @@ class PipelineStatusTracker:
             "detail": str(detail or "")[:120],
             "updated_at": _now_iso(),
         }
+
+    def export_state(self) -> dict[str, Any]:
+        return {code: dict(self._items[code]) for code, _ in self.MODULES}
+
+    def load_state(self, data: dict[str, Any] | None) -> None:
+        if not isinstance(data, dict) or not data:
+            return
+        for code, label in self.MODULES:
+            item = data.get(code)
+            if isinstance(item, dict):
+                self._items[code] = {
+                    "id": code,
+                    "label": label,
+                    "status": str(item.get("status") or "IDLE").upper(),
+                    "symbol": str(item.get("symbol") or "--"),
+                    "detail": str(item.get("detail") or "Menunggu siklus pertama")[:120],
+                    "updated_at": item.get("updated_at"),
+                }
 
     def to_list(self) -> list[dict[str, Any]]:
         return [dict(self._items[code]) for code, _ in self.MODULES]

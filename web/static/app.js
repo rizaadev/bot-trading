@@ -787,7 +787,7 @@ function renderQuantTelemetry(qt) {
               <div class="crew-stat-cell"><span>REALIZED</span><strong class="${pnlCls}">${Number(c.total_pnl || 0) >= 0 ? "+" : ""}${fmtUsd(c.total_pnl)}</strong></div>
             </div>
             <div class="crew-foot mono">
-              <span>${c.trades} TRADES · ${c.effective_size_mult}x</span>
+              <span>${c.trades} TRADES · SL×${c.sl_mult_factor ?? 1} TP×${c.tp_mult_factor ?? 1}</span>
               <span class="text-accent">${escapeHtml(tags)}</span>
             </div>
           </div>
@@ -2602,6 +2602,10 @@ function bindEvents() {
         enable_regime_switching: $("btUseRegime").checked,
         enable_partial_tp: $("btUsePartialTp").checked,
         allow_short: Boolean($("btAllowShort")?.checked ?? false),
+        enable_ev_gate: Boolean($("btUseEvGate")?.checked ?? true),
+        enable_kelly_sizing: Boolean($("btUseKelly")?.checked ?? false),
+        enable_strategy_crew: Boolean($("btUseCrew")?.checked ?? true),
+        enable_bayesian_fusion: Boolean($("btUseBayes")?.checked ?? true),
       };
       const r = await apiFetch("/api/backtest/run", { method: "POST", body: JSON.stringify(payload) });
       $("btResultsWrap").classList.remove("hidden");
@@ -2627,7 +2631,8 @@ function bindEvents() {
       $("btAuc").textContent = `ENS ${Number(m.oos_roc_auc || 0).toFixed(3)} (L:${Number(m.lgbm_oos_roc_auc || 0).toFixed(2)} X:${Number(m.xgb_oos_roc_auc || 0).toFixed(2)})`;
 
       const rb = r.regime_breakdown || {};
-      $("btRegimeSummary").textContent = `UP:${rb.TRENDING_UP || 0} DN:${rb.TRENDING_DOWN || 0} SW:${rb.SIDEWAYS || 0} VOL:${rb.HIGH_VOLATILITY || 0}`;
+      const evBlk = r.ev_blocked_count ? ` · EV-BLK:${r.ev_blocked_count}` : "";
+      $("btRegimeSummary").textContent = `UP:${rb.TRENDING_UP || 0} DN:${rb.TRENDING_DOWN || 0} SW:${rb.SIDEWAYS || 0} VOL:${rb.HIGH_VOLATILITY || 0}${evBlk}`;
 
       renderMonteCarloGrid($("btMonteCarloGrid"), r.monte_carlo, $("mcBadge"));
 
@@ -2653,7 +2658,7 @@ function bindEvents() {
               <tr>
                 <td class="mono small">${fmtShortTime(t.opened_at)}</td>
                 <td class="mono small">${fmtShortTime(t.closed_at)}</td>
-                <td>${sideStamp} <span class="stamp stamp-muted">${escapeHtml(t.regime || "--")}</span></td>
+                <td>${sideStamp} <span class="stamp stamp-muted">${escapeHtml(t.regime || "--")}</span>${t.strategy_id ? ` <span class="stamp stamp-tech">${escapeHtml(t.strategy_id)}</span>` : ""}</td>
                 <td class="mono">${fmtPrice(t.entry_price)} → ${fmtPrice(t.exit_price)}</td>
                 <td class="mono num text-muted">${fmtUsd(t.fee)}</td>
                 <td class="mono num ${cls}">${t.realized_pnl >= 0 ? "+" : ""}${fmtUsd(t.realized_pnl)}</td>
@@ -2694,6 +2699,9 @@ function bindEvents() {
           enable_ensemble_xgb: $("pfUseXgb").checked,
           enable_regime_switching: $("pfUseRegime").checked,
           enable_partial_tp: $("pfUsePartialTp").checked,
+          enable_ev_gate: Boolean($("pfUseEvGate")?.checked ?? true),
+          enable_kelly_sizing: Boolean($("pfUseKelly")?.checked ?? false),
+          enable_strategy_crew: Boolean($("pfUseCrew")?.checked ?? true),
         }),
       });
       $("pfResultsWrap").classList.remove("hidden");

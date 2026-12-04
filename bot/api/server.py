@@ -788,7 +788,13 @@ def create_app(
             market_type=bt_market_type,
             enable_short_selling=allow_short,
             leverage=bt_leverage,
+            min_ev_edge_pct=cfg.min_ev_edge_pct,
+            kelly_fraction=cfg.kelly_fraction,
         )
+        use_ev_gate = cfg.enable_ev_gate if req.enable_ev_gate is None else bool(req.enable_ev_gate)
+        use_kelly = cfg.enable_kelly_sizing if req.enable_kelly_sizing is None else bool(req.enable_kelly_sizing)
+        use_crew = cfg.enable_strategy_crew if req.enable_strategy_crew is None else bool(req.enable_strategy_crew)
+        use_bayes = cfg.enable_bayesian_fusion if req.enable_bayesian_fusion is None else bool(req.enable_bayesian_fusion)
         use_deriv = (
             cfg.enable_derivatives_features if req.enable_derivatives is None else req.enable_derivatives
         )
@@ -840,6 +846,10 @@ def create_app(
                 False,
                 use_regime,
                 allow_short,
+                use_ev_gate,
+                use_kelly,
+                use_crew,
+                use_bayes,
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -877,7 +887,13 @@ def create_app(
             max_total_drawdown_pct=cfg.max_total_drawdown_pct,
             fee_rate=cfg.fee_rate,
             slippage_rate=cfg.slippage_rate,
+            min_ev_edge_pct=cfg.min_ev_edge_pct,
+            kelly_fraction=cfg.kelly_fraction,
         )
+        use_ev_gate = cfg.enable_ev_gate if req.enable_ev_gate is None else bool(req.enable_ev_gate)
+        use_kelly = cfg.enable_kelly_sizing if req.enable_kelly_sizing is None else bool(req.enable_kelly_sizing)
+        use_crew = cfg.enable_strategy_crew if req.enable_strategy_crew is None else bool(req.enable_strategy_crew)
+        use_bayes = cfg.enable_bayesian_fusion if req.enable_bayesian_fusion is None else bool(req.enable_bayesian_fusion)
         bt_mgr = SignalModelManager(
             models_dir=cfg.models_dir,
             horizon_bars=cfg.horizon_bars,
@@ -909,6 +925,10 @@ def create_app(
                 risk_params=r_params,
                 n_splits=5,
                 enable_regime_switching=use_regime,
+                enable_ev_gate=use_ev_gate,
+                enable_kelly_sizing=use_kelly,
+                enable_strategy_crew=use_crew,
+                enable_bayesian_fusion=use_bayes,
             )
 
         try:
@@ -959,7 +979,13 @@ def create_app(
             max_total_drawdown_pct=cfg.max_total_drawdown_pct,
             fee_rate=cfg.fee_rate,
             slippage_rate=cfg.slippage_rate,
+            min_ev_edge_pct=cfg.min_ev_edge_pct,
+            kelly_fraction=cfg.kelly_fraction,
         )
+        use_ev_gate = cfg.enable_ev_gate if req.enable_ev_gate is None else bool(req.enable_ev_gate)
+        use_kelly = cfg.enable_kelly_sizing if req.enable_kelly_sizing is None else bool(req.enable_kelly_sizing)
+        use_crew = cfg.enable_strategy_crew if req.enable_strategy_crew is None else bool(req.enable_strategy_crew)
+        use_bayes = cfg.enable_bayesian_fusion if req.enable_bayesian_fusion is None else bool(req.enable_bayesian_fusion)
         try:
             raw_df = await asyncio.to_thread(market_data.fetch_ohlcv, sym, req.timeframe, req.bars, True, False)
             enriched = await asyncio.to_thread(
@@ -975,6 +1001,10 @@ def create_app(
                 base_rp,
                 use_regime,
                 5,
+                cfg.enable_ev_gate if req.enable_ev_gate is None else bool(req.enable_ev_gate),
+                cfg.enable_kelly_sizing if req.enable_kelly_sizing is None else bool(req.enable_kelly_sizing),
+                cfg.enable_strategy_crew if req.enable_strategy_crew is None else bool(req.enable_strategy_crew),
+                cfg.enable_bayesian_fusion if req.enable_bayesian_fusion is None else bool(req.enable_bayesian_fusion),
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc

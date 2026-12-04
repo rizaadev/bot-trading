@@ -11,6 +11,7 @@ import pandas as pd
 
 from bot.ml.model import SignalModelManager
 from bot.ml.regime import blend_signal_with_regime, summarize_regime_distribution
+from bot.quant import bayesian_fuse_probability, get_crew_sl_tp_factors, select_crew_strategy
 from bot.risk.risk_manager import RiskManager, RiskParams
 
 BARS_PER_YEAR: dict[str, float] = {
@@ -45,6 +46,13 @@ class BacktestReport:
     oos_bars: int
     regime_switching_enabled: bool = False
     regime_breakdown: dict[str, int] = field(default_factory=dict)
+    strategy_crew_enabled: bool = False
+    ev_gate_enabled: bool = False
+    kelly_sizing_enabled: bool = False
+    bayesian_fusion_enabled: bool = False
+    ev_blocked_count: int = 0
+    crew_paused_count: int = 0
+    strategy_breakdown: list[dict[str, Any]] = field(default_factory=list)
     model_metrics: dict[str, Any] = field(default_factory=dict)
     top_features: list[dict[str, Any]] = field(default_factory=list)
     monte_carlo: dict[str, Any] = field(default_factory=dict)
@@ -71,6 +79,13 @@ class BacktestReport:
             "oos_bars": self.oos_bars,
             "regime_switching_enabled": self.regime_switching_enabled,
             "regime_breakdown": self.regime_breakdown,
+            "strategy_crew_enabled": self.strategy_crew_enabled,
+            "ev_gate_enabled": self.ev_gate_enabled,
+            "kelly_sizing_enabled": self.kelly_sizing_enabled,
+            "bayesian_fusion_enabled": self.bayesian_fusion_enabled,
+            "ev_blocked_count": self.ev_blocked_count,
+            "crew_paused_count": self.crew_paused_count,
+            "strategy_breakdown": self.strategy_breakdown,
             "model_metrics": self.model_metrics,
             "top_features": self.top_features,
             "monte_carlo": self.monte_carlo,
@@ -100,9 +115,22 @@ def simulate_oos_backtest(
     top_features: list[dict[str, Any]] | None = None,
     enable_regime_switching: bool = False,
     allow_short: bool = False,
+    enable_ev_gate: bool = False,
+    enable_kelly_sizing: bool = False,
+    enable_strategy_crew: bool = False,
+    enable_bayesian_fusion: bool = False,
 ) -> BacktestReport:
     """Run an anti-lookahead bar-by-bar backtest over strictly out-of-sample probabilities."""
-    risk = RiskManager(risk_params or RiskParams())
+    from dataclasses import replace as _dc_replace
+
+    base_rp = risk_params or RiskParams()
+    eff_rp = _dc_replace(
+        base_rp,
+        enable_ev_gate=bool(enable_ev_gate),
+        enable_kelly_sizing=bool(enable_kelly_sizing),
+    )
+    risk = RiskManager(eff_rp)
+    apply_ev_kelly = bool(enable_ev_gate or enable_kelly_sizing)
     valid_mask = oos_probabilities.notna()
     if valid_mask.sum() < 10:
         raise ValueError("Jumlah bar Out-Of-Sample terlalu sedikit untuk backtest.")
@@ -122,6 +150,15 @@ def simulate_oos_backtest(
     pending_atr: float = 0.0
     pending_size_mult: float = 1.0
     pending_regime: str = "SIDEWAYS"
+    pending_strategy_id: str = "TREND_RIDER"
+    pending_sl_factor: float = 1.0
+    pending_tp_factor: float = 1.0
+    pending_tp1_factor: float = 1.0
+    pending_trail_factor: float = 1.0
+    pending_win_prob: float | None = None
+    pending_funding_rate: float = 0.0
+    ev_blocked_count: int = 0
+    crew_paused_count: int = 0
 
     trades: list[dict[str, Any]] = []
     equity_curve: list[dict[str, Any]] = []
@@ -163,6 +200,7 @@ def simulate_oos_backtest(
                 "realized_pnl_pct": round(pnl_pct, 2),
                 "reason": reason,
                 "regime": pos.get("regime", "SIDEWAYS"),
+                "strategy_id": pos.get("strategy_id", "TREND_RIDER"),
                 "opened_at": pos["opened_at"],
                 "closed_at": _ms_to_iso(ts_ms),
                 "entry_time": pos["entry_time"],
@@ -210,7 +248,14 @@ def simulate_oos_backtest(
                 open_positions_count=0,
                 kill_switch=False,
                 ai_size_multiplier=pending_size_mult,
+                win_prob=pending_win_prob if apply_ev_kelly else None,
+                funding_rate=pending_funding_rate,
+                sl_mult_factor=pending_sl_factor,
+                tp_mult_factor=pending_tp_factor,
+                tp1_mult_factor=pending_tp1_factor,
             )
+            if not plan.approved and "EV Gate" in plan.reason:
+                ev_blocked_count += 1
             if plan.approved:
                 cash -= plan.margin_required + plan.fee
                 total_fees += plan.fee
@@ -231,6 +276,8 @@ def simulate_oos_backtest(
                     "opened_at": _ms_to_iso(ts_ms),
                     "entry_time": ts_ms // 1000,
                     "regime": pending_regime,
+                    "strategy_id": pending_strategy_id,
+                    "trailing_mult_factor": pending_trail_factor,
                 }
         elif pending_action == "SHORT" and allow_short and position is None:
             plan = risk.plan_short_entry(
@@ -244,7 +291,14 @@ def simulate_oos_backtest(
                 open_positions_count=0,
                 kill_switch=False,
                 ai_size_multiplier=pending_size_mult,
+                win_prob=pending_win_prob if apply_ev_kelly else None,
+                funding_rate=pending_funding_rate,
+                sl_mult_factor=pending_sl_factor,
+                tp_mult_factor=pending_tp_factor,
+                tp1_mult_factor=pending_tp1_factor,
             )
+            if not plan.approved and "EV Gate" in plan.reason:
+                ev_blocked_count += 1
             if plan.approved:
                 cash -= plan.margin_required + plan.fee
                 total_fees += plan.fee
@@ -265,6 +319,8 @@ def simulate_oos_backtest(
                     "opened_at": _ms_to_iso(ts_ms),
                     "entry_time": ts_ms // 1000,
                     "regime": pending_regime,
+                    "strategy_id": pending_strategy_id,
+                    "trailing_mult_factor": pending_trail_factor,
                 }
         elif pending_action == "SELL" and position is not None and position["side"] == "LONG":
             _record_full_close(position, bar_open, "ML_SELL_SIGNAL", ts_ms)
@@ -276,6 +332,12 @@ def simulate_oos_backtest(
         pending_action = None
         pending_atr = 0.0
         pending_size_mult = 1.0
+        pending_sl_factor = 1.0
+        pending_tp_factor = 1.0
+        pending_tp1_factor = 1.0
+        pending_trail_factor = 1.0
+        pending_win_prob = None
+        pending_funding_rate = 0.0
 
         # 2. Intra-bar conservative Liquidation -> SL -> Partial TP1 -> TP2 check & trailing stop update
         if position is not None:
@@ -339,6 +401,7 @@ def simulate_oos_backtest(
                                 "realized_pnl_pct": round(pnl_pct, 2),
                                 "reason": "PARTIAL_TP1",
                                 "regime": position.get("regime", "SIDEWAYS"),
+                                "strategy_id": position.get("strategy_id", "TREND_RIDER"),
                                 "opened_at": position["opened_at"],
                                 "closed_at": _ms_to_iso(ts_ms),
                                 "entry_time": position["entry_time"],
@@ -374,6 +437,7 @@ def simulate_oos_backtest(
                         atr=bar_atr,
                         side=pos_side,
                         current_low=bar_low,
+                        trailing_mult_factor=float(position.get("trailing_mult_factor", 1.0)),
                     )
                     position["stop_loss"] = new_sl
                     position["highest_price"] = new_ext
@@ -423,40 +487,74 @@ def simulate_oos_backtest(
         # 5. Evaluate signal at bar i close for execution at bar i+1 open
         p_up = probs.iloc[i]
         if i < n_bars - 1 and pd.notna(p_up):
+            row_dict = row.to_dict()
+            bar_deriv = {
+                "funding_rate": float(row_dict["funding_rate"])
+                if "funding_rate" in row_dict and pd.notna(row_dict["funding_rate"])
+                else 0.0,
+                "oi_change_24h": float(row_dict["oi_change_24h"])
+                if "oi_change_24h" in row_dict and pd.notna(row_dict["oi_change_24h"])
+                else 0.0,
+                "fear_greed_index": float(row_dict["fear_greed"])
+                if "fear_greed" in row_dict and pd.notna(row_dict["fear_greed"])
+                else 50.0,
+            }
             if enable_regime_switching:
                 reg = blend_signal_with_regime(
                     ml_prob=float(p_up),
-                    row=row.to_dict(),
+                    row=row_dict,
                     base_buy_threshold=buy_prob_threshold,
                     base_sell_threshold=sell_prob_threshold,
                     enable_regime_switching=True,
                 )
-                sig = reg.signal
+                eff_prob = reg.blended_prob
+                eff_buy_t = reg.effective_buy_threshold
+                eff_sell_t = reg.effective_sell_threshold
                 size_mult = reg.regime_size_factor
                 reg_label = reg.regime
             else:
-                sig = (
-                    "BUY"
-                    if float(p_up) >= buy_prob_threshold
-                    else ("SELL" if float(p_up) <= sell_prob_threshold else "HOLD")
-                )
+                eff_prob = float(p_up)
+                eff_buy_t = buy_prob_threshold
+                eff_sell_t = sell_prob_threshold
                 size_mult = 1.0
                 reg_label = "ENSEMBLE_ONLY"
 
-            if position is None:
-                if sig == "BUY":
-                    pending_action = "BUY"
+            if enable_bayesian_fusion:
+                b_res = bayesian_fuse_probability(
+                    prior_prob=eff_prob,
+                    derivatives=bar_deriv,
+                    enabled=True,
+                )
+                eff_prob = b_res.posterior_prob
+
+            sig = "BUY" if eff_prob >= eff_buy_t else ("SELL" if eff_prob <= eff_sell_t else "HOLD")
+
+            if position is None and (sig == "BUY" or (sig == "SELL" and allow_short)):
+                crew_sel = select_crew_strategy(
+                    regime=reg_label,
+                    signal=sig,
+                    derivatives=bar_deriv,
+                    all_trades=list(reversed(trades)),
+                    enabled=enable_strategy_crew,
+                )
+                if enable_strategy_crew and not crew_sel.allowed:
+                    crew_paused_count += 1
+                else:
+                    eff_size = size_mult * (crew_sel.size_multiplier if enable_strategy_crew else 1.0)
+                    pending_action = "BUY" if sig == "BUY" else "SHORT"
                     pending_atr = bar_atr
-                    pending_size_mult = size_mult
+                    pending_size_mult = eff_size
                     pending_regime = reg_label
-                elif sig == "SELL" and allow_short:
-                    pending_action = "SHORT"
-                    pending_atr = bar_atr
-                    pending_size_mult = size_mult
-                    pending_regime = reg_label
-            elif position["side"] == "LONG" and sig == "SELL":
+                    pending_strategy_id = crew_sel.strategy_id
+                    pending_sl_factor = crew_sel.sl_mult_factor if enable_strategy_crew else 1.0
+                    pending_tp_factor = crew_sel.tp_mult_factor if enable_strategy_crew else 1.0
+                    pending_tp1_factor = crew_sel.tp1_mult_factor if enable_strategy_crew else 1.0
+                    pending_trail_factor = crew_sel.trailing_mult_factor if enable_strategy_crew else 1.0
+                    pending_win_prob = eff_prob if sig == "BUY" else (1.0 - eff_prob)
+                    pending_funding_rate = bar_deriv["funding_rate"]
+            elif position is not None and position["side"] == "LONG" and sig == "SELL":
                 pending_action = "SELL"
-            elif position["side"] == "SHORT" and sig == "BUY":
+            elif position is not None and position["side"] == "SHORT" and sig == "BUY":
                 pending_action = "BUY_COVER"
 
     # Quantitative performance summary
@@ -489,6 +587,20 @@ def simulate_oos_backtest(
     avg_win_pct = float(np.mean([t["realized_pnl_pct"] for t in wins])) if wins else 0.0
     avg_loss_pct = float(np.mean([t["realized_pnl_pct"] for t in losses])) if losses else 0.0
     regime_dist = summarize_regime_distribution(sim_df) if "adx_14_raw" in sim_df.columns else {}
+    strat_buckets: dict[str, list[dict[str, Any]]] = {}
+    for t in trades:
+        sid = str(t.get("strategy_id") or "TREND_RIDER")
+        strat_buckets.setdefault(sid, []).append(t)
+    strategy_breakdown = [
+        {
+            "strategy_id": sid,
+            "trades": len(items),
+            "wins": sum(1 for x in items if x["realized_pnl"] > 0),
+            "win_rate_pct": round(sum(1 for x in items if x["realized_pnl"] > 0) / len(items) * 100.0, 2),
+            "total_pnl": round(sum(x["realized_pnl"] for x in items), 2),
+        }
+        for sid, items in sorted(strat_buckets.items(), key=lambda kv: sum(x["realized_pnl"] for x in kv[1]), reverse=True)
+    ]
     from bot.engine.quant_lab import run_monte_carlo_simulation
 
     monte_carlo = run_monte_carlo_simulation(trades, initial_capital=initial_capital)
@@ -512,6 +624,13 @@ def simulate_oos_backtest(
         oos_bars=n_bars,
         regime_switching_enabled=enable_regime_switching,
         regime_breakdown=regime_dist,
+        strategy_crew_enabled=enable_strategy_crew,
+        ev_gate_enabled=enable_ev_gate,
+        kelly_sizing_enabled=enable_kelly_sizing,
+        bayesian_fusion_enabled=enable_bayesian_fusion,
+        ev_blocked_count=ev_blocked_count,
+        crew_paused_count=crew_paused_count,
+        strategy_breakdown=strategy_breakdown,
         model_metrics=model_metrics or {},
         top_features=top_features or [],
         monte_carlo=monte_carlo,
@@ -533,6 +652,10 @@ def run_walk_forward_backtest(
     save_model: bool = False,
     enable_regime_switching: bool | None = None,
     allow_short: bool = False,
+    enable_ev_gate: bool = False,
+    enable_kelly_sizing: bool = False,
+    enable_strategy_crew: bool = False,
+    enable_bayesian_fusion: bool = False,
 ) -> BacktestReport:
     """Train walk-forward LightGBM+XGBoost ensemble and backtest on strict OOS predictions."""
     wf = model_manager.train_walk_forward(
@@ -564,4 +687,8 @@ def run_walk_forward_backtest(
         top_features=wf.top_features,
         enable_regime_switching=use_regime,
         allow_short=allow_short,
+        enable_ev_gate=enable_ev_gate,
+        enable_kelly_sizing=enable_kelly_sizing,
+        enable_strategy_crew=enable_strategy_crew,
+        enable_bayesian_fusion=enable_bayesian_fusion,
     )

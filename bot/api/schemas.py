@@ -35,6 +35,10 @@ class BacktestRequest(BaseModel):
     partial_tp_ratio: float | None = Field(default=None, ge=0.10, le=0.80)
     atr_tp1_mult: float | None = Field(default=None, ge=0.5, le=8.0)
     allow_short: bool | None = None
+    enable_ev_gate: bool | None = None
+    enable_kelly_sizing: bool | None = None
+    enable_strategy_crew: bool | None = None
+    enable_bayesian_fusion: bool | None = None
 
 
 class PortfolioBacktestRequest(BaseModel):
@@ -53,6 +57,10 @@ class PortfolioBacktestRequest(BaseModel):
     enable_ensemble_xgb: bool | None = None
     enable_regime_switching: bool | None = None
     enable_partial_tp: bool | None = None
+    enable_ev_gate: bool | None = None
+    enable_kelly_sizing: bool | None = None
+    enable_strategy_crew: bool | None = None
+    enable_bayesian_fusion: bool | None = None
 
 
 class OptimizerRequest(BaseModel):
@@ -63,6 +71,10 @@ class OptimizerRequest(BaseModel):
     enable_derivatives: bool | None = None
     enable_ensemble_xgb: bool | None = None
     enable_regime_switching: bool | None = None
+    enable_ev_gate: bool | None = None
+    enable_kelly_sizing: bool | None = None
+    enable_strategy_crew: bool | None = None
+    enable_bayesian_fusion: bool | None = None
 
 
 class TrainRequest(BaseModel):
@@ -193,6 +205,10 @@ class SettingsUpdateRequest(BaseModel):
     partial_tp_ratio: float | None = Field(default=None, ge=0.10, le=0.80)
     atr_tp1_mult: float | None = Field(default=None, ge=0.5, le=8.0)
     allow_short: bool | None = None
+    enable_ev_gate: bool | None = None
+    enable_kelly_sizing: bool | None = None
+    enable_strategy_crew: bool | None = None
+    enable_bayesian_fusion: bool | None = None
     move_sl_to_breakeven_on_tp1: bool | None = None
     max_daily_loss_pct: float | None = Field(default=None, gt=0.005, le=0.50)
     max_total_drawdown_pct: float | None = Field(default=None, gt=0.01, le=0.80)

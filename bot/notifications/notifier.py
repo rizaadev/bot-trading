@@ -242,18 +242,32 @@ class NotificationService:
             return None
         pnl = float(summary.get("total_pnl", 0.0))
         level = "success" if pnl >= 0 else "warning"
+        qt = summary.get("quant_telemetry") or {}
+        ms = qt.get("equity_milestones") or {}
+        crew = qt.get("strategy_crew") or []
+        fn = qt.get("funnel") or {}
+        fields = [
+            ("Total Equity", f"${summary.get('equity', 0):,.2f} ({float(ms.get('current_multiple', 1.0)):.2f}x)"),
+            ("Available Cash", f"${summary.get('cash', 0):,.2f}"),
+            ("Total PnL", f"{pnl:+,.2f} ({summary.get('total_pnl_pct', 0):+.2f}%)"),
+            ("Daily PnL", f"{summary.get('daily_pnl_pct', 0):+.2f}%"),
+            ("Drawdown", f"{summary.get('drawdown_pct', 0):.2f}%"),
+            ("Win Rate", f"{summary.get('win_rate_pct', 0):.1f}% ({summary.get('total_trades', 0)} trades)"),
+        ]
+        if fn:
+            fields.append(
+                ("Decision Funnel", f"{fn.get('cycles_count', 0)} cycles · pass {fn.get('pass_rate_pct', 0):.1f}%")
+            )
+        if crew:
+            top_c = max(crew, key=lambda c: float(c.get("total_pnl", 0.0)))
+            fields.append(
+                ("Top Crew", f"{top_c['name']} (${float(top_c.get('total_pnl', 0)):+,.2f} · {top_c['status']})")
+            )
         return self.send(
-            title="Ringkasan Harian Portofolio Octaviq",
+            title="Ringkasan Harian Portofolio Octaviq v7.3",
             body=f"Mode: {summary.get('mode', 'PAPER_LOCAL')} | Status Bot: {'Aktif' if summary.get('bot_running') else 'Dijeda'}",
             level=level,
-            fields=[
-                ("Total Equity", f"${summary.get('equity', 0):,.2f}"),
-                ("Available Cash", f"${summary.get('cash', 0):,.2f}"),
-                ("Total PnL", f"{pnl:+,.2f} ({summary.get('total_pnl_pct', 0):+.2f}%)"),
-                ("Daily PnL", f"{summary.get('daily_pnl_pct', 0):+.2f}%"),
-                ("Drawdown", f"{summary.get('drawdown_pct', 0):.2f}%"),
-                ("Win Rate", f"{summary.get('win_rate_pct', 0):.1f}% ({summary.get('total_trades', 0)} trades)"),
-            ],
+            fields=fields,
         )
 
     def send_test_alert(self) -> dict[str, Any]:

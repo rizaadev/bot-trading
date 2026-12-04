@@ -6,6 +6,7 @@ from bot.quant.strategy_crew import (
     CREW_DEFINITIONS,
     CrewSelection,
     build_crew_overview,
+    get_crew_sl_tp_factors,
     select_crew_strategy,
 )
 from bot.quant.telemetry import (
@@ -26,6 +27,7 @@ __all__ = [
     "evaluate_pre_trade_vetting",
     "CREW_DEFINITIONS",
     "CrewSelection",
+    "get_crew_sl_tp_factors",
     "select_crew_strategy",
     "build_crew_overview",
     "DecisionFunnelTracker",
