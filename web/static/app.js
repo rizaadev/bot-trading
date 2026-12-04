@@ -1107,12 +1107,51 @@ function syncSettingsToggleDependencies() {
   if ($("setAtrTp1")) $("setAtrTp1").disabled = !tpOn;
 }
 
+function renderAiChainStamps(aiStatus, cfg = null) {
+  const wrap = $("aiProviderChainStamps");
+  if (!wrap) return;
+  const provs = aiStatus?.providers || [];
+  if (!provs.length) {
+    wrap.innerHTML = `<span class="stamp stamp-muted">HEURISTIC ONLY</span>`;
+    return;
+  }
+  wrap.innerHTML = provs
+    .map((p, idx) => {
+      const name = String(p.provider || "").toUpperCase();
+      if (!p.configured) {
+        return `<span class="stamp stamp-muted" title="Belum diisi API key">#${idx + 1} ${escapeHtml(name)}: OFF</span>`;
+      }
+      if (p.status === "COOLDOWN") {
+        return `<span class="stamp stamp-warn" title="${escapeHtml(p.last_error || "Cooldown kuota")}"><i class="led"></i>#${idx + 1} ${escapeHtml(name)}: ${p.cooldown_remaining_sec}s</span>`;
+      }
+      const keyNote = p.key_count > 1 ? `×${p.key_count}` : "";
+      return `<span class="stamp stamp-pos" title="${escapeHtml(p.model || "")} (OK:${p.success_count || 0})"><i class="led"></i>#${idx + 1} ${escapeHtml(name)}${keyNote}: READY</span>`;
+    })
+    .join("");
+
+  if (cfg) {
+    const activeCount = provs.filter((p) => p.configured).length;
+    const badge = $("settingsKeyStatus");
+    if (badge) {
+      badge.className = activeCount > 0 ? "stamp stamp-pos" : "stamp stamp-warn";
+      badge.textContent =
+        activeCount > 1
+          ? `${activeCount} PROVIDERS ACTIVE`
+          : activeCount === 1
+          ? `1 PROVIDER LIVE`
+          : "FALLBACK MODE";
+    }
+  }
+}
+
 function populateSettingsForm(cfg) {
   state.settings = cfg;
 
   const badge = $("settingsKeyStatus");
-  badge.className = cfg.gemini_configured ? "stamp stamp-pos" : "stamp stamp-warn";
-  badge.textContent = cfg.gemini_configured ? `LIVE (${cfg.gemini_key_masked})` : "FALLBACK MODE";
+  const anyAi = Boolean(cfg.any_ai_configured ?? cfg.gemini_configured);
+  badge.className = anyAi ? "stamp stamp-pos" : "stamp stamp-warn";
+  badge.textContent = anyAi ? `LIVE (${cfg.gemini_key_masked || "MULTI-AI"})` : "FALLBACK MODE";
+  renderAiChainStamps(cfg.ai_providers_status, cfg);
 
   const tnBadge = $("testnetKeyStatus");
   const exchLabel = (cfg.testnet_exchange || "binance").toUpperCase();
@@ -1135,9 +1174,45 @@ function populateSettingsForm(cfg) {
   nBadge.textContent = channels.length ? `ACTIVE: ${channels.join(" + ")}` : "OFF";
 
   $("setApiKey").value = "";
+  $("setApiKey").placeholder = cfg.gemini_configured
+    ? `Tersimpan (${cfg.gemini_key_masked}) · isi untuk ubah`
+    : "Kosongkan jika tetap (bisa key1,key2)";
   $("setGeminiModel").value = cfg.gemini_model || "gemini-4-hydrogen";
   $("setGoogleSearch").checked = Boolean(cfg.enable_google_search);
   $("setCooldown").value = cfg.validation_cooldown_sec;
+  if ($("setAiStrategy")) $("setAiStrategy").value = cfg.ai_routing_strategy || "failover";
+  if ($("setAiProviderOrder")) {
+    const ord = Array.isArray(cfg.ai_provider_order)
+      ? cfg.ai_provider_order.join(",")
+      : cfg.ai_provider_order || "gemini,groq,openrouter,deepseek,anthropic,openai";
+    $("setAiProviderOrder").value = ord;
+  }
+
+  const setMaskedPlaceholder = (id, configured, masked, fallback) => {
+    const el = $(id);
+    if (!el) return;
+    el.value = "";
+    el.placeholder = configured ? `Tersimpan (${masked}) · isi untuk ubah` : fallback;
+  };
+  setMaskedPlaceholder("setGroqKey", cfg.groq_configured, cfg.groq_key_masked, "gsk_... (kosongkan jika tetap)");
+  setMaskedPlaceholder("setOpenRouterKey", cfg.openrouter_configured, cfg.openrouter_key_masked, "sk-or-v1-... (kosongkan jika tetap)");
+  setMaskedPlaceholder("setDeepseekKey", cfg.deepseek_configured, cfg.deepseek_key_masked, "sk-... (kosongkan jika tetap)");
+  setMaskedPlaceholder("setAnthropicKey", cfg.anthropic_configured, cfg.anthropic_key_masked, "sk-ant-... (kosongkan jika tetap)");
+  setMaskedPlaceholder("setOpenAiKey", cfg.openai_configured, cfg.openai_key_masked, "sk-... (kosongkan jika tetap)");
+
+  if ($("setGroqModel")) $("setGroqModel").value = cfg.groq_model || "llama-3.3-70b-versatile";
+  if ($("setOpenRouterModel")) $("setOpenRouterModel").value = cfg.openrouter_model || "deepseek/deepseek-chat-v3-0324:free";
+  if ($("setDeepseekModel")) $("setDeepseekModel").value = cfg.deepseek_model || "deepseek-chat";
+  if ($("setAnthropicModel")) $("setAnthropicModel").value = cfg.anthropic_model || "claude-3-5-haiku-latest";
+  if ($("setOpenAiModel")) $("setOpenAiModel").value = cfg.openai_model || "gpt-4o-mini";
+  if ($("setOpenAiBaseUrl")) $("setOpenAiBaseUrl").value = cfg.openai_base_url || "https://api.openai.com/v1";
+
+  if (
+    $("backupAiDetails") &&
+    (cfg.groq_configured || cfg.openrouter_configured || cfg.deepseek_configured || cfg.anthropic_configured || cfg.openai_configured)
+  ) {
+    $("backupAiDetails").open = true;
+  }
 
   if ($("setLabelingMode")) $("setLabelingMode").value = cfg.labeling_mode || "triple_barrier";
   if ($("setAlphaFeatures")) $("setAlphaFeatures").checked = Boolean(cfg.enable_alpha_features ?? true);
@@ -1261,6 +1336,9 @@ function renderOpsHealth(ops) {
       tgBadge.className = "stamp stamp-muted";
       tgBadge.textContent = "2-WAY OFF";
     }
+  }
+  if (ops.ai_providers) {
+    renderAiChainStamps(ops.ai_providers);
   }
   if (ops.last_scanner) {
     renderScannerResults(ops.last_scanner);
@@ -2419,6 +2497,16 @@ function bindEvents() {
 
   $("btnRefreshOps")?.addEventListener("click", loadOpsHealth);
 
+  $("btnRefreshAiStatus")?.addEventListener("click", async () => {
+    try {
+      const st = await apiFetch("/api/ai/providers");
+      renderAiChainStamps(st, state.settings);
+      toast(`AI Router aktif: ${st.active_display}`, "ok");
+    } catch (err) {
+      toast(`Gagal memuat status kuota AI: ${err.message}`, "err");
+    }
+  });
+
   $("btnPreset2Way")?.addEventListener("click", () => {
     if ($("setExecMode")) $("setExecMode").value = "EXCHANGE_TESTNET";
     if ($("setMarketType")) $("setMarketType").value = "futures";
@@ -2547,6 +2635,17 @@ function bindEvents() {
       gemini_model: $("setGeminiModel").value,
       enable_google_search: $("setGoogleSearch").checked,
       validation_cooldown_sec: Number($("setCooldown").value),
+      ai_routing_strategy: $("setAiStrategy")?.value || "failover",
+      ai_provider_order: ($("setAiProviderOrder")?.value || "gemini,groq,openrouter,deepseek,anthropic,openai")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+      groq_model: $("setGroqModel")?.value.trim() || "llama-3.3-70b-versatile",
+      openrouter_model: $("setOpenRouterModel")?.value.trim() || "deepseek/deepseek-chat-v3-0324:free",
+      deepseek_model: $("setDeepseekModel")?.value.trim() || "deepseek-chat",
+      anthropic_model: $("setAnthropicModel")?.value.trim() || "claude-3-5-haiku-latest",
+      openai_model: $("setOpenAiModel")?.value.trim() || "gpt-4o-mini",
+      openai_base_url: $("setOpenAiBaseUrl")?.value.trim() || "https://api.openai.com/v1",
       labeling_mode: $("setLabelingMode")?.value || "triple_barrier",
       enable_alpha_features: Boolean($("setAlphaFeatures")?.checked ?? true),
       enable_prob_calibration: Boolean($("setProbCalib")?.checked ?? true),
@@ -2603,6 +2702,16 @@ function bindEvents() {
     };
     const rawGem = $("setApiKey").value.trim();
     if (rawGem) payload.gemini_api_key = rawGem;
+    const rawGroq = $("setGroqKey")?.value.trim() || "";
+    if (rawGroq) payload.groq_api_key = rawGroq;
+    const rawOr = $("setOpenRouterKey")?.value.trim() || "";
+    if (rawOr) payload.openrouter_api_key = rawOr;
+    const rawDs = $("setDeepseekKey")?.value.trim() || "";
+    if (rawDs) payload.deepseek_api_key = rawDs;
+    const rawAnt = $("setAnthropicKey")?.value.trim() || "";
+    if (rawAnt) payload.anthropic_api_key = rawAnt;
+    const rawOai = $("setOpenAiKey")?.value.trim() || "";
+    if (rawOai) payload.openai_api_key = rawOai;
     const rawTnKey = $("setTestnetKey").value.trim();
     if (rawTnKey) payload.testnet_api_key = rawTnKey;
     const rawTnSec = $("setTestnetSecret").value.trim();

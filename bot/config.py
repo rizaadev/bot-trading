@@ -22,16 +22,25 @@ SUPPORTED_GEMINI_MODELS = (
     "gemini-3.1-flash-lite",
 )
 
+SUPPORTED_AI_PROVIDERS = (
+    "gemini",
+    "groq",
+    "openrouter",
+    "deepseek",
+    "anthropic",
+    "openai",
+)
+
 DEPRECATED_MODEL_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0")
 
 
 def _mask_secret(raw: str) -> str:
-    clean = raw.strip()
-    if not clean:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
         return ""
-    if len(clean) >= 10:
-        return f"{clean[:4]}...{clean[-4:]}"
-    return "***"
+    first = parts[0]
+    masked = f"{first[:4]}...{first[-4:]}" if len(first) >= 10 else "***"
+    return f"{masked} (+{len(parts) - 1})" if len(parts) > 1 else masked
 
 
 class BotConfig(BaseSettings):
@@ -50,11 +59,25 @@ class BotConfig(BaseSettings):
     auth_secret_key: str = Field(default="")
     auth_session_ttl_hours: int = Field(default=168, ge=1, le=720)
 
-    # Gemini AI
+    # Gemini AI & Multi-Provider Quota Failover Router
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-4-hydrogen")
     enable_google_search: bool = Field(default=True)
     validation_cooldown_sec: int = Field(default=900, ge=30, le=86400)
+    ai_routing_strategy: Literal["failover", "round_robin"] = Field(default="failover")
+    ai_provider_order: str = Field(default="gemini,groq,openrouter,deepseek,anthropic,openai")
+
+    deepseek_api_key: str = Field(default="")
+    deepseek_model: str = Field(default="deepseek-chat")
+    anthropic_api_key: str = Field(default="")
+    anthropic_model: str = Field(default="claude-3-5-haiku-latest")
+    groq_api_key: str = Field(default="")
+    groq_model: str = Field(default="llama-3.3-70b-versatile")
+    openrouter_api_key: str = Field(default="")
+    openrouter_model: str = Field(default="deepseek/deepseek-chat-v3-0324:free")
+    openai_api_key: str = Field(default="")
+    openai_model: str = Field(default="gpt-4o-mini")
+    openai_base_url: str = Field(default="https://api.openai.com/v1")
 
     # Market Data, WebSocket Stream & Derivatives
     exchange_id: str = Field(default="binance")
@@ -201,6 +224,46 @@ class BotConfig(BaseSettings):
     def effective_gemini_key(self) -> str:
         return self.gemini_api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
 
+    def effective_deepseek_key(self) -> str:
+        return self.deepseek_api_key.strip() or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+
+    def effective_anthropic_key(self) -> str:
+        return self.anthropic_api_key.strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+
+    def effective_groq_key(self) -> str:
+        return self.groq_api_key.strip() or os.environ.get("GROQ_API_KEY", "").strip()
+
+    def effective_openrouter_key(self) -> str:
+        return self.openrouter_api_key.strip() or os.environ.get("OPENROUTER_API_KEY", "").strip()
+
+    def effective_openai_key(self) -> str:
+        return self.openai_api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+
+    @property
+    def ai_provider_order_list(self) -> list[str]:
+        seen: list[str] = []
+        for raw_item in str(self.ai_provider_order or "").split(","):
+            p = raw_item.strip().lower()
+            if p in SUPPORTED_AI_PROVIDERS and p not in seen:
+                seen.append(p)
+        for p in SUPPORTED_AI_PROVIDERS:
+            if p not in seen:
+                seen.append(p)
+        return seen
+
+    @property
+    def has_any_ai_key(self) -> bool:
+        return any(
+            (
+                self.effective_gemini_key(),
+                self.effective_groq_key(),
+                self.effective_openrouter_key(),
+                self.effective_deepseek_key(),
+                self.effective_anthropic_key(),
+                self.effective_openai_key(),
+            )
+        )
+
     def effective_testnet_key(self) -> str:
         if self.testnet_exchange == "bybit":
             return (
@@ -289,11 +352,31 @@ class BotConfig(BaseSettings):
             "auth_username": self.auth_username,
             "auth_configured": bool(self.auth_username and self.auth_password_hash),
             "gemini_configured": self.has_gemini_key,
+            "any_ai_configured": self.has_any_ai_key,
             "gemini_key_masked": _mask_secret(self.effective_gemini_key()),
             "gemini_model": self.gemini_model,
             "supported_gemini_models": list(SUPPORTED_GEMINI_MODELS),
+            "supported_ai_providers": list(SUPPORTED_AI_PROVIDERS),
             "enable_google_search": self.enable_google_search,
             "validation_cooldown_sec": self.validation_cooldown_sec,
+            "ai_routing_strategy": self.ai_routing_strategy,
+            "ai_provider_order": self.ai_provider_order_list,
+            "deepseek_configured": bool(self.effective_deepseek_key()),
+            "deepseek_key_masked": _mask_secret(self.effective_deepseek_key()),
+            "deepseek_model": self.deepseek_model,
+            "anthropic_configured": bool(self.effective_anthropic_key()),
+            "anthropic_key_masked": _mask_secret(self.effective_anthropic_key()),
+            "anthropic_model": self.anthropic_model,
+            "groq_configured": bool(self.effective_groq_key()),
+            "groq_key_masked": _mask_secret(self.effective_groq_key()),
+            "groq_model": self.groq_model,
+            "openrouter_configured": bool(self.effective_openrouter_key()),
+            "openrouter_key_masked": _mask_secret(self.effective_openrouter_key()),
+            "openrouter_model": self.openrouter_model,
+            "openai_configured": bool(self.effective_openai_key()),
+            "openai_key_masked": _mask_secret(self.effective_openai_key()),
+            "openai_model": self.openai_model,
+            "openai_base_url": self.openai_base_url,
             "exchange_id": self.exchange_id,
             "watchlist": self.watchlist_symbols,
             "timeframe": self.timeframe,

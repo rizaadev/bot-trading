@@ -977,33 +977,148 @@
           <div class="settings-matrix">
             <section class="pane-block">
               <div class="pane-head">
-                <h2 class="pane-title mono">01 // GEMINI 4 AI VALIDATOR</h2>
+                <h2 class="pane-title mono">01 // MULTI-PROVIDER AI VALIDATOR &amp; QUOTA FAILOVER</h2>
                 <span id="settingsKeyStatus" class="stamp stamp-warn">FALLBACK MODE</span>
               </div>
               <div class="pane-body stack-form">
+                <div class="ai-chain-bar">
+                  <div class="head-inline" style="justify-content:space-between; width:100%;">
+                    <span class="small mono text-muted">LIVE FAILOVER CHAIN STATUS</span>
+                    <button id="btnRefreshAiStatus" class="btn btn-ghost btn-sm" type="button">Refresh Quota</button>
+                  </div>
+                  <div id="aiProviderChainStamps" class="ai-chain-stamps"></div>
+                </div>
+
+                <div class="two-col">
+                  <label>
+                    <span>STRATEGI KUOTA AI</span>
+                    <select id="setAiStrategy" class="select-input mono">
+                      <option value="failover">Prioritas Berurutan (Failover saat 429/Habis)</option>
+                      <option value="round_robin">Round-Robin + Auto-Failover (Gilir Merata)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>VALIDATION CACHE COOLDOWN (SEC)</span>
+                    <input id="setCooldown" type="number" class="text-input mono" value="900" min="30" max="86400" />
+                  </label>
+                </div>
+
                 <label>
-                  <span>GEMINI_API_KEY (STORED LOCALLY IN .ENV)</span>
-                  <input id="setApiKey" type="password" class="text-input mono" placeholder="Kosongkan jika tidak ingin mengubah" autocomplete="off" />
+                  <span>URUTAN PRIORITAS PROVIDER (COMMA)</span>
+                  <input id="setAiProviderOrder" type="text" class="text-input mono" value="gemini,groq,openrouter,deepseek,anthropic,openai" />
                 </label>
-                <label>
-                  <span>MODEL GEMINI (INTERACTIONS API)</span>
-                  <select id="setGeminiModel" class="select-input mono">
-                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Cepat · Optimal Free/Paid)</option>
-                    <option value="gemini-4-hydrogen">gemini-4-hydrogen (Seimbang · Auto-Failover)</option>
-                    <option value="gemini-4-argon">gemini-4-argon (High-Reasoning · Deep Analysis)</option>
-                    <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Lightweight)</option>
-                    <option value="gemini-4-carbon">gemini-4-carbon (Frontier · Paid Tier)</option>
-                    <option value="gemini-4-neon">gemini-4-neon (Frontier Fast · Paid Tier)</option>
-                  </select>
-                </label>
+
+                <div class="two-col">
+                  <label>
+                    <span>GEMINI_API_KEY (BISA MULTI-KEY KOMA)</span>
+                    <input id="setApiKey" type="password" class="text-input mono" placeholder="Kosongkan jika tetap (key1,key2)" autocomplete="off" />
+                  </label>
+                  <label>
+                    <span>MODEL GEMINI (INTERACTIONS API)</span>
+                    <select id="setGeminiModel" class="select-input mono">
+                      <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Cepat · Optimal Free/Paid)</option>
+                      <option value="gemini-4-hydrogen">gemini-4-hydrogen (Seimbang · Auto-Failover)</option>
+                      <option value="gemini-4-argon">gemini-4-argon (High-Reasoning · Deep Analysis)</option>
+                      <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Lightweight)</option>
+                      <option value="gemini-4-carbon">gemini-4-carbon (Frontier · Paid Tier)</option>
+                      <option value="gemini-4-neon">gemini-4-neon (Frontier Fast · Paid Tier)</option>
+                    </select>
+                  </label>
+                </div>
+
                 <label class="switch-row">
                   <input id="setGoogleSearch" type="checkbox" class="switch-input" checked />
-                  <span>Aktifkan Google Search Grounding (berita kripto real-time)</span>
+                  <span>Aktifkan Google Search Grounding pada Gemini (matikan untuk hemat kuota Free Tier)</span>
                 </label>
-                <label>
-                  <span>VALIDATION COOLDOWN CACHE (SEC)</span>
-                  <input id="setCooldown" type="number" class="text-input mono" value="900" min="30" max="86400" />
-                </label>
+
+                <details id="backupAiDetails" class="ai-backup-details">
+                  <summary class="mono">CADANGAN KUOTA AI // GROQ · OPENROUTER · DEEPSEEK · CLAUDE · OPENAI</summary>
+                  <div class="ai-backup-body stack-form">
+                    <div class="two-col">
+                      <label>
+                        <span>GROQ_API_KEY (GRATIS &amp; CEPAT)</span>
+                        <input id="setGroqKey" type="password" class="text-input mono" placeholder="gsk_... (kosongkan jika tetap)" autocomplete="off" />
+                      </label>
+                      <label>
+                        <span>GROQ MODEL</span>
+                        <input id="setGroqModel" type="text" list="groqModelsList" class="text-input mono" value="llama-3.3-70b-versatile" />
+                      </label>
+                    </div>
+
+                    <div class="two-col">
+                      <label>
+                        <span>OPENROUTER_API_KEY (MODEL :FREE / MULTI)</span>
+                        <input id="setOpenRouterKey" type="password" class="text-input mono" placeholder="sk-or-v1-... (kosongkan jika tetap)" autocomplete="off" />
+                      </label>
+                      <label>
+                        <span>OPENROUTER MODEL</span>
+                        <input id="setOpenRouterModel" type="text" list="openRouterModelsList" class="text-input mono" value="deepseek/deepseek-chat-v3-0324:free" />
+                      </label>
+                    </div>
+
+                    <div class="two-col">
+                      <label>
+                        <span>DEEPSEEK_API_KEY (RESMI)</span>
+                        <input id="setDeepseekKey" type="password" class="text-input mono" placeholder="sk-... (kosongkan jika tetap)" autocomplete="off" />
+                      </label>
+                      <label>
+                        <span>DEEPSEEK MODEL</span>
+                        <input id="setDeepseekModel" type="text" list="deepseekModelsList" class="text-input mono" value="deepseek-chat" />
+                      </label>
+                    </div>
+
+                    <div class="two-col">
+                      <label>
+                        <span>ANTHROPIC_API_KEY (CLAUDE)</span>
+                        <input id="setAnthropicKey" type="password" class="text-input mono" placeholder="sk-ant-... (kosongkan jika tetap)" autocomplete="off" />
+                      </label>
+                      <label>
+                        <span>CLAUDE MODEL</span>
+                        <input id="setAnthropicModel" type="text" list="anthropicModelsList" class="text-input mono" value="claude-3-5-haiku-latest" />
+                      </label>
+                    </div>
+
+                    <div class="two-col">
+                      <label>
+                        <span>OPENAI / CUSTOM_API_KEY</span>
+                        <input id="setOpenAiKey" type="password" class="text-input mono" placeholder="sk-... (kosongkan jika tetap)" autocomplete="off" />
+                      </label>
+                      <label>
+                        <span>OPENAI / CUSTOM MODEL</span>
+                        <input id="setOpenAiModel" type="text" list="openAiModelsList" class="text-input mono" value="gpt-4o-mini" />
+                      </label>
+                    </div>
+
+                    <label>
+                      <span>OPENAI COMPATIBLE BASE URL (OPENAI / TOGETHER / CEREBRAS / MISTRAL)</span>
+                      <input id="setOpenAiBaseUrl" type="text" class="text-input mono" value="https://api.openai.com/v1" />
+                    </label>
+
+                    <datalist id="groqModelsList">
+                      <option value="llama-3.3-70b-versatile"></option>
+                      <option value="deepseek-r1-distill-llama-70b"></option>
+                      <option value="qwen-qwq-32b"></option>
+                    </datalist>
+                    <datalist id="openRouterModelsList">
+                      <option value="deepseek/deepseek-chat-v3-0324:free"></option>
+                      <option value="deepseek/deepseek-r1:free"></option>
+                      <option value="meta-llama/llama-3.3-70b-instruct:free"></option>
+                      <option value="anthropic/claude-3.5-haiku"></option>
+                    </datalist>
+                    <datalist id="deepseekModelsList">
+                      <option value="deepseek-chat"></option>
+                      <option value="deepseek-reasoner"></option>
+                    </datalist>
+                    <datalist id="anthropicModelsList">
+                      <option value="claude-3-5-haiku-latest"></option>
+                      <option value="claude-sonnet-4-20250514"></option>
+                    </datalist>
+                    <datalist id="openAiModelsList">
+                      <option value="gpt-4o-mini"></option>
+                      <option value="gpt-4.1-mini"></option>
+                    </datalist>
+                  </div>
+                </details>
               </div>
             </section>
 

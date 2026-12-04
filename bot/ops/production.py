@@ -17,11 +17,21 @@ from typing import Any
 _LOG = logging.getLogger(__name__)
 _BACKUP_LOCK = threading.Lock()
 _TG_BOT_TOKEN_PATH_RE = re.compile(r"(/bot)(\d+:[A-Za-z0-9_-]{8,})")
+_API_SECRET_PATTERNS = (
+    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bgsk_[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+)
 
 
 def redact_secrets(text: str) -> str:
     """Scrub sensitive credential tokens from log strings."""
-    return _TG_BOT_TOKEN_PATH_RE.sub(r"\1<REDACTED>", str(text))
+    out = _TG_BOT_TOKEN_PATH_RE.sub(r"\1<REDACTED>", str(text))
+    for pat in _API_SECRET_PATTERNS:
+        out = pat.sub("<REDACTED_KEY>", out)
+    return out
 
 
 class SecretRedactingFilter(logging.Filter):

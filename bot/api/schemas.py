@@ -99,6 +99,20 @@ class SettingsUpdateRequest(BaseModel):
     gemini_model: str | None = None
     enable_google_search: bool | None = None
     validation_cooldown_sec: int | None = Field(default=None, ge=30, le=86400)
+    ai_routing_strategy: Literal["failover", "round_robin"] | None = None
+    ai_provider_order: list[str] | str | None = None
+
+    deepseek_api_key: str | None = None
+    deepseek_model: str | None = None
+    anthropic_api_key: str | None = None
+    anthropic_model: str | None = None
+    groq_api_key: str | None = None
+    groq_model: str | None = None
+    openrouter_api_key: str | None = None
+    openrouter_model: str | None = None
+    openai_api_key: str | None = None
+    openai_model: str | None = None
+    openai_base_url: str | None = None
 
     exchange_id: str | None = None
     watchlist: list[str] | None = None

@@ -1862,3 +1862,45 @@ html, body {
   max-height: 210px;
   overflow-y: auto;
 }
+
+/* ==================== MULTI-PROVIDER AI FAILOVER DRAWER ==================== */
+
+.ai-chain-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+}
+
+.ai-chain-stamps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-backup-details {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-void);
+}
+
+.ai-backup-details > summary {
+  cursor: pointer;
+  padding: 8px 10px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--ink-secondary);
+  user-select: none;
+  list-style-position: inside;
+}
+
+.ai-backup-details[open] > summary {
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--ink-primary);
+}
+
+.ai-backup-body {
+  padding: 10px;
+}

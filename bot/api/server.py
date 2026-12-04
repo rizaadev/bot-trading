@@ -68,6 +68,11 @@ WEB_DIR = PROJECT_ROOT / "web"
 
 SECRET_ENV_FIELDS = {
     "gemini_api_key": "GEMINI_API_KEY",
+    "deepseek_api_key": "DEEPSEEK_API_KEY",
+    "anthropic_api_key": "ANTHROPIC_API_KEY",
+    "groq_api_key": "GROQ_API_KEY",
+    "openrouter_api_key": "OPENROUTER_API_KEY",
+    "openai_api_key": "OPENAI_API_KEY",
     "testnet_api_key": "TESTNET_API_KEY",
     "testnet_api_secret": "TESTNET_API_SECRET",
     "live_api_key": "LIVE_API_KEY",
@@ -201,6 +206,19 @@ def create_app(
         enable_google_search=cfg.enable_google_search,
         cooldown_sec=cfg.validation_cooldown_sec,
         client=gemini_client,
+        routing_strategy=cfg.ai_routing_strategy,
+        provider_order=cfg.ai_provider_order_list,
+        deepseek_api_key=cfg.effective_deepseek_key(),
+        deepseek_model=cfg.deepseek_model,
+        anthropic_api_key=cfg.effective_anthropic_key(),
+        anthropic_model=cfg.anthropic_model,
+        groq_api_key=cfg.effective_groq_key(),
+        groq_model=cfg.groq_model,
+        openrouter_api_key=cfg.effective_openrouter_key(),
+        openrouter_model=cfg.openrouter_model,
+        openai_api_key=cfg.effective_openai_key(),
+        openai_model=cfg.openai_model,
+        openai_base_url=cfg.openai_base_url,
     )
     notifier = NotificationService(
         telegram_bot_token=cfg.effective_telegram_token(),
@@ -1057,9 +1075,15 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.get("/api/ai/providers")
+    async def get_ai_providers_status() -> dict[str, Any]:
+        return gemini_validator.get_providers_status()
+
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
-        return cfg.to_public_dict()
+        pub = cfg.to_public_dict()
+        pub["ai_providers_status"] = gemini_validator.get_providers_status()
+        return pub
 
     @app.put("/api/settings")
     async def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
@@ -1110,6 +1134,16 @@ def create_app(
                 model = "gemini-4-hydrogen"
             updates["gemini_model"] = model
 
+        if "ai_provider_order" in updates:
+            raw_ord = updates.pop("ai_provider_order")
+            items = raw_ord if isinstance(raw_ord, list) else str(raw_ord or "").split(",")
+            clean_ord = ",".join(str(x).strip().lower() for x in items if str(x).strip())
+            if clean_ord:
+                cfg.ai_provider_order = clean_ord
+                to_persist_db["ai_provider_order"] = ",".join(cfg.ai_provider_order_list)
+                if not offline_mode:
+                    persist_env_value("AI_PROVIDER_ORDER", ",".join(cfg.ai_provider_order_list))
+
         if "watchlist" in updates:
             clean_list = [_normalize_symbol(s) for s in updates["watchlist"] if s.strip()]
             if clean_list:
@@ -1133,6 +1167,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         public_cfg = cfg.to_public_dict()
+        public_cfg["ai_providers_status"] = gemini_validator.get_providers_status()
         await ws_manager.broadcast({"type": "settings_updated", "data": public_cfg})
         return public_cfg
 

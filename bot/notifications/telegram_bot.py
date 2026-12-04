@@ -191,6 +191,10 @@ class TelegramCommandBot:
         if cmd == "/health":
             ops = await asyncio.to_thread(self.engine.get_ops_health)
             wd = ops.get("watchdog") or {}
+            ai_st = ops.get("ai_providers") or {}
+            ai_provs = [p for p in (ai_st.get("providers") or []) if p.get("configured")]
+            ready_cnt = sum(1 for p in ai_provs if str(p.get("status", "")).startswith(("READY", "PARTIAL")))
+            ai_label = ai_st.get("active_display") or "heuristic-fallback"
             up = int(ops.get("uptime_sec") or 0)
             h, m = up // 3600, (up % 3600) // 60
             ws_ok = "LIVE" if (ops.get("ws_stream") or {}).get("connected") else "POLL"
@@ -200,6 +204,7 @@ class TelegramCommandBot:
                 f"Version: <code>{ops.get('version')}</code> · Uptime: <code>{h}h {m}m</code>\n"
                 f"Heartbeat Age: <code>{ops.get('heartbeat_age_sec')}s</code> · DB: <code>{ops.get('db_size_kb')} KB</code>\n"
                 f"Watchdog Active: <code>{wd.get('active')}</code> · Restarts: <code>{wd.get('restarts', 0)}</code>\n"
+                f"AI Router: <code>{ai_label}</code> ({ready_cnt}/{len(ai_provs)} ready)\n"
                 f"Market WS: <code>{ws_ok}</code> · User WS: <code>{uws_ok}</code>\n"
                 f"Last Error: <code>{ops.get('last_error') or 'NONE'}</code>"
             )
