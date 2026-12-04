@@ -827,12 +827,19 @@ class ExecutionBroker:
         client_order_id: str,
         reduce_only: bool = False,
         force_ioc: bool = False,
+        explicit_limit_price: float | None = None,
+        force_market: bool = False,
     ) -> dict[str, Any]:
         params = self._client_order_params(client_order_id)
         if reduce_only and self.market_type == "futures":
             params["reduceOnly"] = True
         try:
-            if (force_ioc or self.order_type == "LIMIT_IOC") and hasattr(client, "create_order"):
+            if explicit_limit_price is not None and explicit_limit_price > 0 and hasattr(client, "create_order"):
+                limit_price = self._format_price(client, symbol, float(explicit_limit_price))
+                ioc_params = {**params, "timeInForce": "IOC"}
+                return client.create_order(symbol, "limit", side.lower(), precise_qty, limit_price, ioc_params)
+
+            if not force_market and (force_ioc or self.order_type == "LIMIT_IOC") and hasattr(client, "create_order"):
                 cap_mult = (1.0 + self.max_spread_pct) if side == "BUY" else max(0.5, 1.0 - self.max_spread_pct)
                 limit_price = self._format_price(client, symbol, ref_price * cap_mult)
                 ioc_params = {**params, "timeInForce": "IOC"}
@@ -867,8 +874,22 @@ class ExecutionBroker:
         ref_price: float,
         client_order_id: str,
         reduce_only: bool = False,
+        limit_price: float | None = None,
+        force_order_type: str | None = None,
     ) -> dict[str, Any]:
-        if self.order_type == "SMART_MAKER":
+        eff_ot = str(force_order_type or self.order_type).upper()
+        if limit_price is not None and limit_price > 0:
+            return self._submit_standard_order(
+                client=client,
+                symbol=symbol,
+                side=side,
+                precise_qty=precise_qty,
+                ref_price=ref_price,
+                client_order_id=client_order_id,
+                reduce_only=reduce_only,
+                explicit_limit_price=limit_price,
+            )
+        if eff_ot == "SMART_MAKER":
             order, maker_hit, imbalance = self._submit_smart_maker_order(
                 client=client,
                 symbol=symbol,
@@ -889,6 +910,8 @@ class ExecutionBroker:
             ref_price=ref_price,
             client_order_id=client_order_id,
             reduce_only=reduce_only,
+            force_ioc=(eff_ot == "LIMIT_IOC"),
+            force_market=(eff_ot == "MARKET"),
         )
 
     def execute_entry(
@@ -903,15 +926,19 @@ class ExecutionBroker:
         stop_loss: float = 0.0,
         take_profit: float = 0.0,
         current_total_exposure_usd: float = 0.0,
+        limit_price: float | None = None,
+        force_order_type: str | None = None,
     ) -> OrderExecutionResult:
         """Execute a LONG (BUY) or SHORT (SELL) entry on local paper, Testnet, or armed Live."""
         clean_pos_side = "SHORT" if str(pos_side).upper() == "SHORT" else "LONG"
         order_side: Literal["BUY", "SELL"] = "SELL" if clean_pos_side == "SHORT" else "BUY"
         client_oid = self._new_client_order_id(symbol, order_side)
+        eff_ot = str(force_order_type or self.order_type).upper()
 
         if self.mode == "PAPER_LOCAL":
-            is_maker = self.order_type == "SMART_MAKER"
-            sim_px = market_price if is_maker else expected_entry
+            is_limit = limit_price is not None and limit_price > 0
+            is_maker = is_limit or eff_ot == "SMART_MAKER"
+            sim_px = float(limit_price) if is_limit else (market_price if eff_ot == "SMART_MAKER" else expected_entry)
             sim_fee = (expected_fee * 0.4) if is_maker else expected_fee
             sim_slip = 0.0 if is_maker else expected_slippage
             return OrderExecutionResult(
@@ -926,10 +953,10 @@ class ExecutionBroker:
                 slippage_cost=sim_slip,
                 exchange_order_id="",
                 client_order_id=client_oid,
-                order_type=self.order_type,
+                order_type="LIMIT" if is_limit else eff_ot,
                 maker_filled=is_maker,
                 status="FILLED",
-                note=f"Simulated local {clean_pos_side} paper fill ({self.order_type})",
+                note=f"Simulated local {clean_pos_side} paper fill ({'LIMIT' if is_limit else eff_ot})",
             )
 
         pre = self.preflight_buy_check(
@@ -952,10 +979,14 @@ class ExecutionBroker:
             ref_price=market_price,
             client_order_id=client_oid,
             reduce_only=False,
+            limit_price=limit_price,
+            force_order_type=eff_ot,
         )
         filled_qty, avg_opt, cost_opt = self._resolve_order_filled(client, ex_symbol, order, pre.precise_qty)
         if filled_qty <= 0:
-            raise RuntimeError(f"Order {self.order_type} untuk {symbol} tidak terisi (filled=0).")
+            raise RuntimeError(
+                f"Order {'LIMIT @ ' + str(limit_price) if limit_price else eff_ot} untuk {symbol} tidak terisi langsung (filled=0)."
+            )
 
         fill_price = avg_opt if (avg_opt and avg_opt > 0) else expected_entry
         notional = cost_opt if (cost_opt and cost_opt > 0) else (filled_qty * fill_price)

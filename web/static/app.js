@@ -43,6 +43,24 @@ const THEME_PALETTES = {
 
 const PALETTE = { ...THEME_PALETTES.dark };
 
+const TIMEFRAME_SEC = {
+  "1s": 1,
+  "1m": 60,
+  "3m": 180,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "2h": 7200,
+  "4h": 14400,
+  "6h": 21600,
+  "12h": 43200,
+  "1d": 86400,
+  "3d": 259200,
+  "1w": 604800,
+  "1M": 2592000,
+};
+
 const state = {
   summary: null,
   settings: null,
@@ -66,12 +84,23 @@ const state = {
   chartReqId: 0,
   newsReqId: 0,
   liveRefreshPromise: null,
+  latestOrderbook: null,
+  prevObBids: new Map(),
+  prevObAsks: new Map(),
+  obTickGroup: 0,
+  recentTrades: [],
+  lastCandle: null,
+  candleByTime: new Map(),
+  lastChartData: null,
+  posPriceLines: [],
   charts: {
     main: null,
     candleSeries: null,
     volumeSeries: null,
     ema21Series: null,
     ema50Series: null,
+    bbUpperSeries: null,
+    bbLowerSeries: null,
     paperEq: null,
     paperEqSeries: null,
     backtest: null,
@@ -387,6 +416,8 @@ function applyThemeToCharts() {
   }
   if (state.charts.ema21Series) state.charts.ema21Series.applyOptions({ color: PALETTE.tech });
   if (state.charts.ema50Series) state.charts.ema50Series.applyOptions({ color: PALETTE.accent });
+  if (state.charts.bbUpperSeries) state.charts.bbUpperSeries.applyOptions({ color: PALETTE.inkMuted });
+  if (state.charts.bbLowerSeries) state.charts.bbLowerSeries.applyOptions({ color: PALETTE.inkMuted });
   if (state.charts.paperEqSeries) {
     const isLight = document.documentElement.getAttribute("data-theme") === "light";
     state.charts.paperEqSeries.applyOptions({
@@ -453,6 +484,36 @@ function initCharts() {
     lineWidth: 1.5,
     priceLineVisible: false,
     lastValueVisible: false,
+  });
+  state.charts.bbUpperSeries = mainChart.addLineSeries({
+    color: PALETTE.inkMuted,
+    lineWidth: 1,
+    lineStyle: LightweightCharts.LineStyle.Dotted,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    visible: false,
+  });
+  state.charts.bbLowerSeries = mainChart.addLineSeries({
+    color: PALETTE.inkMuted,
+    lineWidth: 1,
+    lineStyle: LightweightCharts.LineStyle.Dotted,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    visible: false,
+  });
+
+  mainChart.subscribeCrosshairMove((param) => {
+    const hud = $("chartCrosshairHud");
+    if (!hud) return;
+    let bar = null;
+    if (param && param.time && param.seriesData && state.charts.candleSeries) {
+      const pt = param.seriesData.get(state.charts.candleSeries);
+      if (pt && Number.isFinite(pt.close)) {
+        bar = { ...pt, volume: state.candleByTime.get(pt.time)?.volume ?? 0 };
+      }
+    }
+    if (!bar) bar = state.lastCandle;
+    renderChartCrosshairHud(bar);
   });
 
   const eqEl = $("paperEquityChart");
@@ -717,36 +778,107 @@ function renderMonteCarloGrid(containerEl, mc, badgeEl = null) {
   attachMonteCarloHover(containerEl, mc);
 }
 
+function _groupObSide(levels, step, isAsk) {
+  const arr = Array.isArray(levels) ? levels : [];
+  if (!step || step <= 0) {
+    return arr.slice(0, 6);
+  }
+  const buckets = new Map();
+  for (const lv of arr) {
+    const px = Number(lv.price || 0);
+    const qty = Number(lv.qty || 0);
+    if (px <= 0 || qty <= 0) continue;
+    const grp = isAsk ? Math.ceil(px / step) * step : Math.floor(px / step) * step;
+    const key = Number(grp.toFixed(6));
+    const cur = buckets.get(key) || { price: key, qty: 0, usd: 0 };
+    cur.qty += qty;
+    cur.usd += px * qty;
+    buckets.set(key, cur);
+  }
+  const list = Array.from(buckets.values());
+  list.sort((a, b) => (isAsk ? a.price - b.price : b.price - a.price));
+  return list.slice(0, 6);
+}
+
+function fmtObQty(q) {
+  const n = Number(q || 0);
+  if (n >= 1000) return n.toFixed(1);
+  if (n >= 10) return n.toFixed(2);
+  if (n >= 1) return n.toFixed(3);
+  return n.toFixed(4);
+}
+
+function fillManualLimitPrice(px) {
+  const num = Number(px);
+  if (!Number.isFinite(num) || num <= 0) return;
+  const modeSel = $("manualOrderMode");
+  const limInp = $("manualLimitPrice");
+  if (modeSel) modeSel.value = "LIMIT";
+  if (limInp) {
+    limInp.classList.remove("hidden");
+    limInp.value = String(num);
+  }
+  toast(`Limit Price diset ke ${fmtPrice(num)} — klik Preview SL/TP atau Open Posisi.`, "info");
+}
+
 function renderMiniOrderBook(ob, scan = null) {
   const asksEl = $("obAsksList");
   const bidsEl = $("obBidsList");
   if (!asksEl || !bidsEl) return;
 
-  if (!ob || (!ob.bids?.length && !ob.asks?.length)) {
-    asksEl.innerHTML = `<div class="text-muted small">Memuat order book...</div>`;
-    bidsEl.innerHTML = "";
-  } else {
-    const asks = (ob.asks || []).slice(0, 5).reverse();
-    const bids = (ob.bids || []).slice(0, 5);
+  if (ob && (ob.bids?.length || ob.asks?.length)) {
+    state.latestOrderbook = ob;
+    const step = Number(state.obTickGroup || 0);
+    const rawAsks = _groupObSide(ob.asks, step, true);
+    const asks = rawAsks.slice().reverse();
+    const bids = _groupObSide(ob.bids, step, false);
     const maxUsd = Math.max(
       1,
       ...asks.map((x) => Number(x.usd || 0)),
       ...bids.map((x) => Number(x.usd || 0))
     );
+    const nextAsks = new Map();
+    const nextBids = new Map();
+    const cur = state.quoteMeta[ob.symbol]?.quoteCurrency || inferQuoteCurrency(ob.symbol || state.selectedSymbol);
 
     asksEl.innerHTML = asks
       .map((lv) => {
+        const key = String(lv.price);
+        nextAsks.set(key, Number(lv.qty || 0));
+        const prevQty = state.prevObAsks.get(key);
+        const flashCls =
+          prevQty == null
+            ? "ob-flash-down"
+            : lv.qty > prevQty * 1.005
+            ? "ob-flash-down"
+            : lv.qty < prevQty * 0.995
+            ? "ob-flash-up"
+            : "";
         const pct = Math.min(100, (Number(lv.usd || 0) / maxUsd) * 100);
-        return `<div class="ob-row"><div class="ob-bar ob-bar-ask" style="width:${pct.toFixed(1)}%"></div><span class="text-neg">${fmtPrice(lv.price)}</span><span class="text-muted">${fmtCompactUsd(lv.usd)}</span></div>`;
+        return `<div class="ob-row ${flashCls}" data-ob-px="${lv.price}" title="Klik untuk pakai sebagai Limit Price"><div class="ob-bar ob-bar-ask" style="width:${pct.toFixed(1)}%"></div><span class="text-neg">${fmtPrice(lv.price, cur)}</span><span class="num">${fmtObQty(lv.qty)}</span><span class="num text-muted">${fmtCompactUsd(lv.usd)}</span></div>`;
       })
       .join("");
 
     bidsEl.innerHTML = bids
       .map((lv) => {
+        const key = String(lv.price);
+        nextBids.set(key, Number(lv.qty || 0));
+        const prevQty = state.prevObBids.get(key);
+        const flashCls =
+          prevQty == null
+            ? "ob-flash-up"
+            : lv.qty > prevQty * 1.005
+            ? "ob-flash-up"
+            : lv.qty < prevQty * 0.995
+            ? "ob-flash-down"
+            : "";
         const pct = Math.min(100, (Number(lv.usd || 0) / maxUsd) * 100);
-        return `<div class="ob-row"><div class="ob-bar ob-bar-bid" style="width:${pct.toFixed(1)}%"></div><span class="text-pos">${fmtPrice(lv.price)}</span><span class="text-muted">${fmtCompactUsd(lv.usd)}</span></div>`;
+        return `<div class="ob-row ${flashCls}" data-ob-px="${lv.price}" title="Klik untuk pakai sebagai Limit Price"><div class="ob-bar ob-bar-bid" style="width:${pct.toFixed(1)}%"></div><span class="text-pos">${fmtPrice(lv.price, cur)}</span><span class="num">${fmtObQty(lv.qty)}</span><span class="num text-muted">${fmtCompactUsd(lv.usd)}</span></div>`;
       })
       .join("");
+
+    state.prevObAsks = nextAsks;
+    state.prevObBids = nextBids;
 
     const sprPct = Number(ob.spread_pct || 0) * 100;
     const sprBadge = $("obSpreadBadge");
@@ -754,7 +886,8 @@ function renderMiniOrderBook(ob, scan = null) {
       sprBadge.textContent = `SPR ${sprPct.toFixed(3)}%`;
       sprBadge.className = `stamp ${sprPct > 0.35 ? "stamp-neg" : sprPct > 0.15 ? "stamp-warn" : "stamp-pos"}`;
     }
-    if ($("obMidPrice")) $("obMidPrice").textContent = fmtPrice(ob.mid_price);
+    if ($("mktSpreadTop")) $("mktSpreadTop").textContent = `${sprPct.toFixed(3)}%`;
+    if ($("obMidPrice")) $("obMidPrice").textContent = fmtPrice(ob.mid_price, cur);
     const obi = Number(ob.obi || 0);
     const obiEl = $("obObiText");
     if (obiEl) {
@@ -765,9 +898,16 @@ function renderMiniOrderBook(ob, scan = null) {
     if ($("obAskDepth")) $("obAskDepth").textContent = fmtCompactUsd(ob.ask_depth_usd);
     const bidShare = Math.max(5, Math.min(95, ((obi + 1) / 2) * 100));
     if ($("obObiFill")) $("obObiFill").style.width = `${bidShare.toFixed(1)}%`;
+  } else if (!state.latestOrderbook) {
+    asksEl.innerHTML = `<div class="text-muted small">Memuat order book...</div>`;
+    bidsEl.innerHTML = "";
   }
 
   // Quant signal summary (Bayesian + EV/Kelly + Vetting + Crew)
+  if (!scan && ob && !scan?._keepQuant) {
+    // When called solely on WS orderbook_update tick, preserve existing Quant Signal labels
+    if (arguments.length === 1) return;
+  }
   const bayesEl = $("qBayesVal");
   const evEl = $("qEvVal");
   const vetEl = $("qVetVal");
@@ -812,6 +952,195 @@ function renderMiniOrderBook(ob, scan = null) {
   if (crewEl) {
     crewEl.textContent = scan?.crew_strategy || "--";
     crewEl.className = scan?.crew_strategy ? "text-accent" : "text-muted";
+  }
+}
+
+function _buildTradeRowHtml(t, cur, flashCls = "") {
+  const isBuy = String(t.side || "BUY").toUpperCase() !== "SELL";
+  const pxCls = isBuy ? "text-pos" : "text-neg";
+  return `<div class="tape-row-trade ${flashCls}" data-trade-px="${t.price}" title="Klik untuk isi Limit Price"><span class="text-muted">${escapeHtml(t.time_str || "--")}</span><span class="${pxCls}">${fmtPrice(t.price, cur)}</span><span class="num">${fmtObQty(t.qty)}</span></div>`;
+}
+
+function renderRecentTrades(trades, symbol = state.selectedSymbol) {
+  const list = $("obRecentTradesList");
+  if (!list) return;
+  const arr = Array.isArray(trades) ? trades.slice(0, 24) : [];
+  state.recentTrades = arr;
+  if (!arr.length) {
+    list.innerHTML = `<div class="text-muted small">Menunggu tape trade...</div>`;
+    return;
+  }
+  const cur = state.quoteMeta[symbol]?.quoteCurrency || inferQuoteCurrency(symbol);
+  list.innerHTML = arr.map((t) => _buildTradeRowHtml(t, cur)).join("");
+}
+
+function prependMarketTrade(tradeItem) {
+  const list = $("obRecentTradesList");
+  if (!list || !tradeItem) return;
+  const cur = state.quoteMeta[tradeItem.symbol]?.quoteCurrency || inferQuoteCurrency(tradeItem.symbol);
+  const flashCls = String(tradeItem.side || "BUY").toUpperCase() === "SELL" ? "tape-flash-sell" : "tape-flash-buy";
+  const emptyBox = list.querySelector(".empty-cell, .text-muted.small");
+  if (emptyBox && list.children.length === 1 && !emptyBox.dataset?.tradePx) {
+    list.innerHTML = "";
+  }
+  const wrap = document.createElement("div");
+  wrap.innerHTML = _buildTradeRowHtml(tradeItem, cur, flashCls);
+  const rowEl = wrap.firstElementChild;
+  if (rowEl) {
+    list.prepend(rowEl);
+    while (list.children.length > 24) {
+      list.lastElementChild?.remove();
+    }
+  }
+}
+
+function renderMarket24hStats(stats, symbol = state.selectedSymbol) {
+  if (!stats) return;
+  const cur = state.quoteMeta[symbol]?.quoteCurrency || inferQuoteCurrency(symbol);
+  if (stats.high_24h != null && $("mkt24hHigh")) $("mkt24hHigh").textContent = fmtPrice(stats.high_24h, cur);
+  if (stats.low_24h != null && $("mkt24hLow")) $("mkt24hLow").textContent = fmtPrice(stats.low_24h, cur);
+  if (stats.volume_24h_usd != null && $("mkt24hVol")) {
+    $("mkt24hVol").textContent = Number(stats.volume_24h_usd) > 0 ? fmtCompactUsd(stats.volume_24h_usd) : "--";
+  }
+  const chgBadge = $("ticker24hChg");
+  if (chgBadge && stats.change_24h_pct != null) {
+    const chg = Number(stats.change_24h_pct);
+    chgBadge.textContent = fmtPct(chg);
+    chgBadge.className = `stamp ${chg >= 0 ? "stamp-pos" : "stamp-neg"}`;
+  }
+}
+
+function renderChartCrosshairHud(bar) {
+  const hud = $("chartCrosshairHud");
+  if (!hud) return;
+  if (!bar || !Number.isFinite(bar.close)) {
+    hud.textContent = "O -- · H -- · L -- · C -- · V --";
+    return;
+  }
+  const cur = state.quoteMeta[state.selectedSymbol]?.quoteCurrency || inferQuoteCurrency(state.selectedSymbol);
+  const o = Number(bar.open ?? bar.close);
+  const h = Number(bar.high ?? bar.close);
+  const l = Number(bar.low ?? bar.close);
+  const c = Number(bar.close);
+  const v = Number(bar.volume ?? 0);
+  const chg = o > 0 ? ((c - o) / o) * 100 : 0;
+  const cls = c >= o ? "text-pos" : "text-neg";
+  hud.innerHTML = `O <strong>${fmtPrice(o, cur)}</strong> · H <strong>${fmtPrice(h, cur)}</strong> · L <strong>${fmtPrice(l, cur)}</strong> · C <strong class="${cls}">${fmtPrice(c, cur)}</strong> (<span class="${cls}">${fmtPct(chg)}</span>) · V <strong>${v.toLocaleString("en-US", { maximumFractionDigits: 2 })}</strong>`;
+}
+
+function syncPositionPriceLines() {
+  const series = state.charts.candleSeries;
+  if (!series) return;
+  for (const pl of state.posPriceLines) {
+    try {
+      series.removePriceLine(pl);
+    } catch {
+      // ignore stale handle
+    }
+  }
+  state.posPriceLines = [];
+  if (!($("chkChartPosLines")?.checked ?? true)) return;
+  const pos = (state.summary?.positions || []).find((p) => p.symbol === state.selectedSymbol);
+  if (!pos) return;
+  const addLine = (price, color, title, style = LightweightCharts.LineStyle.Dashed) => {
+    const px = Number(price || 0);
+    if (!Number.isFinite(px) || px <= 0) return;
+    state.posPriceLines.push(
+      series.createPriceLine({
+        price: px,
+        color,
+        lineWidth: 1,
+        lineStyle: style,
+        axisLabelVisible: true,
+        title,
+      })
+    );
+  };
+  addLine(pos.entry_price, PALETTE.tech, `ENTRY ${pos.side}`, LightweightCharts.LineStyle.Solid);
+  addLine(pos.stop_loss, PALETTE.neg, "SL");
+  if (!pos.tp1_hit && Number(pos.tp1_price || 0) > 0) {
+    addLine(pos.tp1_price, PALETTE.accent, "TP1", LightweightCharts.LineStyle.Dotted);
+  }
+  addLine(pos.take_profit, PALETTE.pos, "TP2");
+  if (Number(pos.liquidation_price || 0) > 0) {
+    addLine(pos.liquidation_price, "#F43F5E", "LIQ", LightweightCharts.LineStyle.Dotted);
+  }
+}
+
+function updateLiveCandleBar(symbol, price, tradeQty = 0) {
+  if (symbol !== state.selectedSymbol || !state.charts.candleSeries || !state.lastCandle) return;
+  const px = Number(price || 0);
+  if (!Number.isFinite(px) || px <= 0) return;
+  const tfSec = TIMEFRAME_SEC[state.selectedTimeframe] || 3600;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const bucketTime = Math.floor(nowSec / tfSec) * tfSec;
+  let bar;
+  if (bucketTime > state.lastCandle.time) {
+    bar = {
+      time: bucketTime,
+      open: state.lastCandle.close,
+      high: Math.max(state.lastCandle.close, px),
+      low: Math.min(state.lastCandle.close, px),
+      close: px,
+      volume: Number(tradeQty || 0),
+    };
+  } else {
+    bar = {
+      time: state.lastCandle.time,
+      open: state.lastCandle.open,
+      high: Math.max(state.lastCandle.high, px),
+      low: Math.min(state.lastCandle.low, px),
+      close: px,
+      volume: Number(state.lastCandle.volume || 0) + Number(tradeQty || 0),
+    };
+  }
+  state.lastCandle = bar;
+  state.candleByTime.set(bar.time, bar);
+  try {
+    state.charts.candleSeries.update({
+      time: bar.time,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+    });
+    if (state.charts.volumeSeries) {
+      state.charts.volumeSeries.update({
+        time: bar.time,
+        value: bar.volume,
+        color: bar.close >= bar.open ? "rgba(22, 199, 132, 0.22)" : "rgba(234, 67, 89, 0.22)",
+      });
+    }
+  } catch {
+    // ignore timestamp mismatch during rapid TF switch
+  }
+  renderChartCrosshairHud(bar);
+}
+
+function updateChartBarCountdown() {
+  const el = $("chartBarCountdown");
+  if (!el) return;
+  const tf = state.selectedTimeframe || "1h";
+  if (tf === "1s") {
+    el.textContent = "1s LIVE";
+    return;
+  }
+  const tfSec = TIMEFRAME_SEC[tf] || 3600;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const rem = Math.max(1, tfSec - (nowSec % tfSec));
+  if (rem >= 86400) {
+    const d = Math.floor(rem / 86400);
+    const h = Math.floor((rem % 86400) / 3600);
+    el.textContent = `${d}d ${String(h).padStart(2, "0")}h`;
+  } else if (rem >= 3600) {
+    const h = Math.floor(rem / 3600);
+    const m = Math.floor((rem % 3600) / 60);
+    const s = rem % 60;
+    el.textContent = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  } else {
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    el.textContent = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 }
 
@@ -1579,12 +1908,18 @@ function renderSummary(s) {
               </div>
             </td>
             <td class="mono num pos-upnl-cell ${cls}">${p.unrealized_pnl >= 0 ? "+" : ""}${fmtUsd(p.unrealized_pnl)} (${fmtPct(p.unrealized_pnl_pct)})</td>
-            <td class="col-sticky-action"><button type="button" class="btn btn-danger-outline btn-sm btn-close-pos" data-close-sym="${escapeHtml(p.symbol)}">Close</button></td>
+            <td class="col-sticky-action">
+              <div class="pos-actions-row">
+                <button type="button" class="btn btn-secondary btn-xs btn-close-pos" data-close-sym="${escapeHtml(p.symbol)}" data-close-ratio="0.5" title="Tutup sebagian 50% posisi">50%</button>
+                <button type="button" class="btn btn-danger-outline btn-xs btn-close-pos" data-close-sym="${escapeHtml(p.symbol)}" data-close-ratio="1">Close</button>
+              </div>
+            </td>
           </tr>
         `;
       })
       .join("");
   }
+  syncPositionPriceLines();
   if (s.quant_telemetry) {
     renderQuantTelemetry(s.quant_telemetry);
   }
@@ -2335,9 +2670,37 @@ async function loadOpsHealth() {
 /* ==================== Data Loaders ==================== */
 
 function syncTimeframePills(tf) {
+  let matchedPill = false;
   document.querySelectorAll(".tf-pill").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tf === tf);
+    const isHit = b.dataset.tf === tf;
+    if (isHit) matchedPill = true;
+    b.classList.toggle("active", isHit);
   });
+  const sel = $("chartTimeframe");
+  if (sel) {
+    if (sel.value !== tf) sel.value = tf;
+    sel.classList.toggle("is-custom-active", !matchedPill);
+  }
+}
+
+function notifyWsFocusSymbol(sym) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN && sym) {
+    try {
+      state.ws.send(JSON.stringify({ type: "focus_symbol", symbol: sym }));
+    } catch {
+      // ignore send errors
+    }
+  }
+}
+
+function applyChartOverlayVisibility() {
+  const showEma = Boolean($("chkChartEma")?.checked ?? true);
+  const showBb = Boolean($("chkChartBb")?.checked ?? false);
+  if (state.charts.ema21Series) state.charts.ema21Series.applyOptions({ visible: showEma });
+  if (state.charts.ema50Series) state.charts.ema50Series.applyOptions({ visible: showEma });
+  if (state.charts.bbUpperSeries) state.charts.bbUpperSeries.applyOptions({ visible: showBb });
+  if (state.charts.bbLowerSeries) state.charts.bbLowerSeries.applyOptions({ visible: showBb });
+  syncPositionPriceLines();
 }
 
 async function loadMarketChart() {
@@ -2346,14 +2709,33 @@ async function loadMarketChart() {
   const reqId = ++state.chartReqId;
   state.selectedSymbol = sym;
   state.selectedTimeframe = tf;
+  state.prevObAsks.clear();
+  state.prevObBids.clear();
   syncTimeframePills(tf);
+  notifyWsFocusSymbol(sym);
+  updateChartBarCountdown();
 
   try {
     const data = await apiFetch(
       `/api/market?symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}&limit=300`
     );
     if (reqId !== state.chartReqId) return;
+    state.lastChartData = data;
     if (state.charts.candleSeries && data.candles.length) {
+      const refClose = Number(data.candles[data.candles.length - 1].close || 100);
+      const pxPrec = refClose < 0.05 ? 6 : refClose < 2 ? 5 : refClose < 50 ? 4 : 2;
+      state.charts.candleSeries.applyOptions({
+        priceFormat: { type: "price", precision: pxPrec, minMove: Number(Math.pow(10, -pxPrec).toFixed(pxPrec)) },
+      });
+      state.charts.main?.timeScale().applyOptions({
+        secondsVisible: tf === "1s",
+        timeVisible: !["1d", "3d", "1w", "1M"].includes(tf),
+      });
+      state.candleByTime.clear();
+      for (const c of data.candles) {
+        state.candleByTime.set(c.time, c);
+      }
+      state.lastCandle = { ...data.candles[data.candles.length - 1] };
       state.charts.candleSeries.setData(data.candles);
       if (state.charts.volumeSeries) {
         state.charts.volumeSeries.setData(
@@ -2366,8 +2748,12 @@ async function loadMarketChart() {
       }
       state.charts.ema21Series.setData(data.ema21);
       state.charts.ema50Series.setData(data.ema50);
+      if (state.charts.bbUpperSeries) state.charts.bbUpperSeries.setData(data.bbUpper || []);
+      if (state.charts.bbLowerSeries) state.charts.bbLowerSeries.setData(data.bbLower || []);
       state.charts.candleSeries.setMarkers(data.markers || []);
+      applyChartOverlayVisibility();
       state.charts.main.timeScale().fitContent();
+      renderChartCrosshairHud(state.lastCandle);
     }
 
     const tech = data.technicals || {};
@@ -2451,6 +2837,10 @@ async function loadMarketChart() {
       mlEl.className = "t-val mono text-muted";
     }
     renderMiniOrderBook(data.orderbook, scan);
+    renderRecentTrades(data.recent_trades || [], sym);
+    if (data.ticker_24h) {
+      renderMarket24hStats(data.ticker_24h, sym);
+    }
   } catch (err) {
     toast(`Gagal memuat chart ${sym}: ${err.message}`, "err");
   }
@@ -2563,15 +2953,26 @@ async function switchTab(tab) {
   }
 }
 
-async function closePosition(symbol) {
+async function closePosition(symbol, closeRatio = 1.0) {
+  const ratio = Math.max(0.05, Math.min(1.0, Number(closeRatio || 1.0)));
+  const isPartial = ratio < 0.99;
+  const pctLabel = Math.round(ratio * 100);
   const confirmed = await openConfirmModal(
-    `Tutup Posisi ${symbol}?`,
-    `Posisi terbuka ${symbol} akan segera ditutup pada harga pasar saat ini.`
+    isPartial ? `Tutup ${pctLabel}% Posisi ${symbol}?` : `Tutup Posisi ${symbol}?`,
+    isPartial
+      ? `${pctLabel}% dari posisi terbuka ${symbol} akan ditutup sekarang; sisa posisi tetap dijaga SL.`
+      : `Posisi terbuka ${symbol} akan segera ditutup pada harga pasar saat ini.`
   );
   if (!confirmed) return;
   try {
-    const res = await apiFetch(`/api/positions/${encodeURIComponent(symbol)}/close`, { method: "POST" });
-    toast(`Posisi ${symbol} ditutup (${fmtPct(res.trade.realized_pnl_pct)})`, "ok");
+    const res = await apiFetch(`/api/positions/${encodeURIComponent(symbol)}/close`, {
+      method: "POST",
+      body: JSON.stringify({ close_ratio: ratio }),
+    });
+    toast(
+      `${isPartial ? `Partial ${pctLabel}%` : "Posisi"} ${symbol} ditutup (${fmtPct(res.trade.realized_pnl_pct)})`,
+      "ok"
+    );
     await refreshLiveViews(false);
   } catch (err) {
     toast(`Gagal menutup posisi: ${err.message}`, "err");
@@ -2702,6 +3103,7 @@ function connectWebSocket() {
     b.className = "stamp stamp-pos";
     b.innerHTML = `<i class="led"></i>LIVE`;
     pushSentinelTape("WS", "Saluran telemetri real-time tersambung.", "pos");
+    notifyWsFocusSymbol(state.selectedSymbol);
     state.wsPingTimer = setInterval(() => {
       if (state.ws && state.ws.readyState === WebSocket.OPEN) {
         try {
@@ -2717,8 +3119,21 @@ function connectWebSocket() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "pong") return;
+      if (msg.type === "orderbook_update" && msg.data?.symbol) {
+        if (msg.data.symbol === state.selectedSymbol) {
+          renderMiniOrderBook(msg.data);
+        }
+        return;
+      }
+      if (msg.type === "market_trade" && msg.data?.symbol) {
+        if (msg.data.symbol === state.selectedSymbol) {
+          prependMarketTrade(msg.data);
+          updateLiveCandleBar(msg.data.symbol, msg.data.price, msg.data.qty);
+        }
+        return;
+      }
       if (msg.type === "price_tick" && msg.data?.symbol && msg.data?.price) {
-        const { symbol, price, change_24h_pct } = msg.data;
+        const { symbol, price, change_24h_pct, high_24h, low_24h, volume_24h_usd } = msg.data;
         const prev = Number(state.lastTickPrices[symbol] ?? state.quoteMeta[symbol]?.price ?? price);
         const dir = price > prev ? 1 : price < prev ? -1 : 0;
         state.lastTickPrices[symbol] = price;
@@ -2728,8 +3143,11 @@ function connectWebSocket() {
           changePct: change_24h_pct != null ? change_24h_pct : state.quoteMeta[symbol]?.changePct,
         };
         if (symbol === state.selectedSymbol && $("livePriceTag")) {
-          $("livePriceTag").textContent = fmtPrice(price);
+          const tickSelCur = state.quoteMeta[symbol]?.quoteCurrency || inferQuoteCurrency(symbol);
+          $("livePriceTag").textContent = fmtPrice(price, tickSelCur);
           triggerPriceFlash($("livePriceTag"), dir);
+          updateLiveCandleBar(symbol, price, 0);
+          renderMarket24hStats({ change_24h_pct, high_24h, low_24h, volume_24h_usd }, symbol);
           if (state.sentinel && typeof state.sentinel.setTelemetryContext === "function") {
             state.sentinel.setTelemetryContext({ symbol, price: Number(price) });
           }
@@ -3004,8 +3422,56 @@ function bindEvents() {
     const btn = e.target.closest(".btn-close-pos");
     if (!btn) return;
     const sym = btn.dataset.closeSym;
-    if (sym) closePosition(sym);
+    const ratio = Number(btn.dataset.closeRatio || 1.0);
+    if (sym) closePosition(sym, ratio);
   });
+
+  $("obTickGroup")?.addEventListener("change", (e) => {
+    state.obTickGroup = Number(e.target.value || 0);
+    state.prevObAsks.clear();
+    state.prevObBids.clear();
+    if (state.latestOrderbook) renderMiniOrderBook(state.latestOrderbook);
+  });
+
+  document.querySelectorAll(".ob-subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.obSubtab;
+      document.querySelectorAll(".ob-subtab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      $("obTradesPanel")?.classList.toggle("hidden", target !== "trades");
+      $("obQuantPanel")?.classList.toggle("hidden", target !== "quant");
+    });
+  });
+
+  $("miniOrderBookPane")?.addEventListener("click", (e) => {
+    const obRow = e.target.closest(".ob-row[data-ob-px]");
+    if (obRow) {
+      fillManualLimitPrice(obRow.dataset.obPx);
+      return;
+    }
+    const trRow = e.target.closest(".tape-row-trade[data-trade-px]");
+    if (trRow) {
+      fillManualLimitPrice(trRow.dataset.tradePx);
+    }
+  });
+
+  $("manualOrderMode")?.addEventListener("change", (e) => {
+    const isLim = e.target.value === "LIMIT";
+    const inp = $("manualLimitPrice");
+    if (inp) {
+      inp.classList.toggle("hidden", !isLim);
+      if (isLim && !inp.value && state.lastCandle?.close) {
+        inp.value = String(state.lastCandle.close);
+      }
+    }
+  });
+
+  ["chkChartEma", "chkChartBb", "chkChartPosLines"].forEach((id) => {
+    $(id)?.addEventListener("change", applyChartOverlayVisibility);
+  });
+
+  if (!state.barCountdownTimer) {
+    state.barCountdownTimer = setInterval(updateChartBarCountdown, 1000);
+  }
 
   document.querySelectorAll(".tf-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3724,14 +4190,22 @@ function bindEvents() {
   async function runManualTicket(dryRun) {
     const sym = $("chartSymbol")?.value || state.selectedSymbol || "BTC/USDT";
     const side = $("manualSideSelect")?.value || "LONG";
+    const orderMode = $("manualOrderMode")?.value || "AUTO";
+    const rawLimit = $("manualLimitPrice")?.value;
+    const limitPrice = orderMode === "LIMIT" && rawLimit ? Number(rawLimit) : null;
     const sizeMult = Number($("manualSizeSelect")?.value || 1.0);
     const out = $("manualTicketPreview");
     const btn = dryRun ? $("btnManualPreview") : $("btnManualOpen");
 
+    if (orderMode === "LIMIT" && (!limitPrice || !Number.isFinite(limitPrice) || limitPrice <= 0)) {
+      toast("Masukkan Harga Limit > 0 (atau klik salah satu harga Order Book).", "err");
+      return;
+    }
+
     if (!dryRun) {
       const ok = await openConfirmModal(
         `Open Posisi Manual ${side} ${sym}?`,
-        `Order ${side} pada ${sym} (${Math.round(sizeMult * 100)}% skala porsi risiko) akan dieksekusi dengan SL, TP1, & TP2 otomatis dari RiskManager.`
+        `Order ${side} (${orderMode}${limitPrice ? ` @ ${limitPrice}` : ""}) pada ${sym} (${Math.round(sizeMult * 100)}% skala porsi risiko) akan dieksekusi dengan SL, TP1, & TP2 otomatis dari RiskManager.`
       );
       if (!ok) return;
     }
@@ -3746,10 +4220,14 @@ function bindEvents() {
             size_multiplier: sizeMult,
             dry_run: Boolean(dryRun),
             note: "Dashboard Manual Ticket",
+            order_mode: orderMode,
+            limit_price: limitPrice,
           }),
         });
         const cur = res.quote_currency || "USD";
-        const summaryHtml = `${escapeHtml(res.symbol)} <strong>${escapeHtml(res.side)}</strong> (${escapeHtml(res.broker_mode)}) · Qty <strong>${Number(res.qty).toFixed(4)}</strong> @ ${fmtPrice(res.entry_price, cur)} · SL <span class="text-neg">${fmtPrice(res.stop_loss, cur)}</span> · TP1 ${fmtPrice(res.tp1_price, cur)} · TP2 <span class="text-pos">${fmtPrice(res.take_profit, cur)}</span> · Margin ${fmtUsd(res.margin_required_usd)} · Max Risk ${fmtUsd(res.risk_amount_usd)}`;
+        const liqTxt = Number(res.liquidation_price || 0) > 0 ? ` · Liq <span class="text-neg">${fmtPrice(res.liquidation_price, cur)}</span>` : "";
+        const modeTxt = res.order_mode && res.order_mode !== "AUTO" ? ` · ${escapeHtml(res.order_mode)}` : "";
+        const summaryHtml = `${escapeHtml(res.symbol)} <strong>${escapeHtml(res.side)}</strong> (${escapeHtml(res.broker_mode)}${modeTxt}) · Qty <strong>${Number(res.qty).toFixed(4)}</strong> @ ${fmtPrice(res.entry_price, cur)} · SL <span class="text-neg">${fmtPrice(res.stop_loss, cur)}</span> · TP1 ${fmtPrice(res.tp1_price, cur)} · TP2 <span class="text-pos">${fmtPrice(res.take_profit, cur)}</span>${liqTxt} · Margin ${fmtUsd(res.margin_required_usd)} · Max Risk ${fmtUsd(res.risk_amount_usd)}`;
         if (out) {
           out.innerHTML = (dryRun ? `<span class="stamp stamp-tech">PREVIEW</span> ` : `<span class="stamp stamp-pos">OPENED</span> `) + summaryHtml;
         }

@@ -1246,6 +1246,151 @@ def test_section_a_five_new_crew_strategies_and_post_macro(tmp_path):
     assert c_paused.status == "PAUSED" and c_paused.allowed is False
 
 
+@pytest.mark.asyncio
+async def test_pro_broker_ws_l2_orderbook_recent_trades_and_focus():
+    from bot.data.ws_stream import ExchangeWebSocketStream
+
+    ob_events = []
+    tr_events = []
+    tick_events = []
+
+    async def on_ob(sym, ob):
+        ob_events.append((sym, ob))
+
+    async def on_tr(sym, tr):
+        tr_events.append((sym, tr))
+
+    async def on_tk(sym, px, chg, ts):
+        tick_events.append((sym, px, chg))
+
+    ws = ExchangeWebSocketStream(
+        exchange_id="bybit",
+        symbols=["BTC/USDT"],
+        on_tick=on_tk,
+        on_orderbook=on_ob,
+        on_trade=on_tr,
+        throttle_sec=0.0,
+        depth_throttle_sec=0.0,
+        trade_throttle_sec=0.0,
+    )
+    # 1. Bybit L2 snapshot + delta update & deletion + crossed-book cleanup
+    await ws._process_bybit_message(
+        {
+            "topic": "orderbook.50.BTCUSDT",
+            "type": "snapshot",
+            "data": {
+                "s": "BTCUSDT",
+                "b": [["65000.0", "1.5"], ["64999.0", "2.0"]],
+                "a": [["65002.0", "1.0"], ["65005.0", "3.0"]],
+            },
+        }
+    )
+    snap = ws.get_orderbook("BTC/USDT", depth=5)
+    assert snap is not None
+    assert snap["best_bid"] == 65000.0 and snap["best_ask"] == 65002.0
+    await ws._process_bybit_message(
+        {
+            "topic": "orderbook.50.BTCUSDT",
+            "type": "delta",
+            "data": {"s": "BTCUSDT", "b": [["64999.0", "0"], ["65000.5", "2.2"]], "a": [["65001.5", "0.8"]]},
+        }
+    )
+    snap2 = ws.get_orderbook("BTC/USDT", depth=5)
+    assert snap2 is not None
+    assert snap2["best_bid"] == 65000.5 and snap2["best_ask"] == 65001.5
+    assert all(lv["price"] != 64999.0 for lv in snap2["bids"])
+
+    # 2. Bybit publicTrade
+    await ws._process_bybit_message(
+        {
+            "topic": "publicTrade.BTCUSDT",
+            "data": [{"T": 1700000000500, "s": "BTCUSDT", "S": "Buy", "v": "0.25", "p": "65001.5", "i": "t1"}],
+        }
+    )
+    trades = ws.get_recent_trades("BTC/USDT", limit=10)
+    assert len(trades) == 1 and trades[0]["side"] == "BUY" and trades[0]["qty"] == 0.25
+
+    # 3. Binance @depth10 + @trade (m=True -> maker is buyer -> taker SELL) + @miniTicker 24h stats
+    ws.set_focus_symbol("ETH/USDT")
+    await ws._process_binance_message(
+        {
+            "stream": "ethusdt@depth10@100ms",
+            "data": {"bids": [["3200.0", "5.0"]], "asks": [["3201.0", "4.0"]]},
+        }
+    )
+    await ws._process_binance_message(
+        {
+            "stream": "ethusdt@trade",
+            "data": {"e": "trade", "s": "ETHUSDT", "p": "3200.5", "q": "1.2", "T": 1700000001000, "m": True, "t": 99},
+        }
+    )
+    await ws._process_binance_message(
+        {
+            "stream": "ethusdt@miniTicker",
+            "data": {"s": "ETHUSDT", "c": "3205.0", "o": "3100.0", "h": "3250.0", "l": "3080.0", "q": "125000000"},
+        }
+    )
+    eth_ob = ws.get_orderbook("ETH/USDT", depth=5)
+    assert eth_ob is not None and eth_ob["best_bid"] == 3200.0
+    eth_tr = ws.get_recent_trades("ETH/USDT", limit=5)
+    assert eth_tr and eth_tr[0]["side"] == "SELL"
+    eth_st = ws.get_ticker_stats("ETH/USDT")
+    assert eth_st is not None and eth_st["high_24h"] == 3250.0 and eth_st["volume_24h_usd"] == 125000000.0
+
+
+def test_pro_broker_1s_to_1M_timeframes_limit_open_and_partial_close_api(tmp_path):
+    from bot.data.market_data import TIMEFRAME_MS
+
+    for tf in ("1s", "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "3d", "1w", "1M"):
+        assert tf in TIMEFRAME_MS
+
+    cfg = BotConfig(data_dir=tmp_path / "pro_broker_db", auth_enabled=False, min_order_notional=10.0)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        # 1. /api/market supports 1s, recent_trades, bbUpper/bbLower, and ticker_24h
+        mkt_1s = client.get("/api/market?symbol=BTC/USDT&timeframe=1s&limit=100")
+        assert mkt_1s.status_code == 200
+        body = mkt_1s.json()
+        assert body["timeframe"] == "1s"
+        assert len(body["candles"]) == 100
+        assert "bbUpper" in body and "bbLower" in body
+        assert len(body["recent_trades"]) >= 5
+        assert "high_24h" in body["ticker_24h"]
+
+        # 2. Dedicated /api/market/trades endpoint
+        tr_res = client.get("/api/market/trades?symbol=BTC/USDT&limit=15")
+        assert tr_res.status_code == 200
+        assert len(tr_res.json()["trades"]) == 15
+
+        # 3. Manual LIMIT dry-run preview & execution + 50% partial close + 100% close
+        px = float(body["candles"][-1]["close"])
+        lim_px = round(px * 0.999, 2)
+        prev = client.post(
+            "/api/positions/open",
+            json={"symbol": "BTC/USDT", "side": "LONG", "size_multiplier": 1.0, "order_mode": "LIMIT", "limit_price": lim_px, "dry_run": True},
+        )
+        assert prev.status_code == 200
+        assert prev.json()["entry_price"] == pytest.approx(lim_px, rel=1e-4)
+        assert prev.json()["order_mode"] == "LIMIT"
+
+        opened = client.post(
+            "/api/positions/open",
+            json={"symbol": "BTC/USDT", "side": "LONG", "size_multiplier": 1.0, "order_mode": "LIMIT", "limit_price": lim_px, "dry_run": False},
+        )
+        assert opened.status_code == 200
+        orig_qty = float(opened.json()["qty"])
+
+        part = client.post("/api/positions/BTC%2FUSDT/close", json={"close_ratio": 0.5})
+        assert part.status_code == 200
+        p_trade = part.json()["trade"]
+        assert p_trade["reason"] == "PARTIAL_MANUAL"
+        assert float(p_trade["remaining_qty"]) == pytest.approx(orig_qty * 0.5, rel=1e-3)
+
+        full = client.post("/api/positions/BTC%2FUSDT/close")
+        assert full.status_code == 200
+        assert len(full.json()["summary"]["positions"]) == 0
+
+
 
 
 

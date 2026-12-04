@@ -385,14 +385,21 @@ def test_api_v7_static_assets_no_resize_observer_on_canvas(tmp_path: Path):
         assert "btnThemeToggle" in html
         assert 'id="tab-portfolio"' in html
         assert 'id="tab-intelligence"' in html
-        assert "/static/sentinel.js?v=8.2" in html
-        assert "/static/crew_anim.js?v=8.2" in html
-        assert "/static/app.js?v=8.2" in html
-        assert "/static/styles.css?v=8.2" in html
+        assert "/static/sentinel.js?v=8.3" in html
+        assert "/static/crew_anim.js?v=8.3" in html
+        assert "/static/app.js?v=8.3" in html
+        assert "/static/styles.css?v=8.3" in html
         assert "9 STRATEGIES READY" in html
+        assert 'id="obRecentTradesList"' in html
+        assert 'id="obTickGroup"' in html
+        assert 'id="manualOrderMode"' in html
+        assert 'id="chartBarCountdown"' in html
+        assert 'id="chartCrosshairHud"' in html
+        assert 'data-tf="1s"' in html
+        assert 'value="1M"' in html
         assert 'id="btnPresetMicroCapital"' in html
         assert 'id="btnPresetMicroCapitalRisk"' in html
-        crew_js = client.get("/static/crew_anim.js?v=8.2")
+        crew_js = client.get("/static/crew_anim.js?v=8.3")
         assert crew_js.status_code == 200
         for sid in (
             "TREND_RIDER",

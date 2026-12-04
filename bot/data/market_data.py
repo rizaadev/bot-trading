@@ -18,27 +18,41 @@ from bot.database import Database
 logger = logging.getLogger(__name__)
 
 TIMEFRAME_MS: dict[str, int] = {
+    "1s": 1_000,
     "1m": 60_000,
+    "3m": 180_000,
     "5m": 300_000,
     "15m": 900_000,
     "30m": 1_800_000,
     "1h": 3_600_000,
     "2h": 7_200_000,
     "4h": 14_400_000,
+    "6h": 21_600_000,
+    "12h": 43_200_000,
     "1d": 86_400_000,
+    "3d": 259_200_000,
+    "1w": 604_800_000,
+    "1M": 2_592_000_000,
 }
 
 FALLBACK_EXCHANGES = ("binance", "bybit", "okx", "kucoin")
 
 YAHOO_INTERVAL_CONFIG: dict[str, tuple[str, str]] = {
+    "1s": ("1m", "1d"),
     "1m": ("1m", "7d"),
+    "3m": ("1m", "7d"),
     "5m": ("5m", "60d"),
     "15m": ("15m", "60d"),
     "30m": ("30m", "60d"),
     "1h": ("1h", "730d"),
     "2h": ("1h", "730d"),
     "4h": ("1h", "730d"),
+    "6h": ("1h", "730d"),
+    "12h": ("1h", "730d"),
     "1d": ("1d", "5y"),
+    "3d": ("1d", "5y"),
+    "1w": ("1wk", "10y"),
+    "1M": ("1mo", "max"),
 }
 
 OFFLINE_QUOTE_USD_RATES: dict[str, float] = {
@@ -164,8 +178,9 @@ class MarketDataService:
             except (TypeError, ValueError):
                 continue
 
-        if timeframe in ("2h", "4h") and rows:
-            rule = "2h" if timeframe == "2h" else "4h"
+        resample_rules = {"3m": "3min", "2h": "2h", "4h": "4h", "6h": "6h", "12h": "12h", "3d": "3D"}
+        if timeframe in resample_rules and rows:
+            rule = resample_rules[timeframe]
             raw_df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
             raw_df["dt"] = pd.to_datetime(raw_df["timestamp"], unit="ms", utc=True)
             raw_df = raw_df.set_index("dt")
@@ -305,11 +320,26 @@ class MarketDataService:
                     return self._rows_to_df(cached_rows[-limit:])
                 raise RuntimeError(f"Gagal mengambil data pasar multi-aset {symbol}: {exc}") from exc
 
+        if timeframe == "1s" and spec.provider == "ccxt":
+            fetched_rows = self._fetch_binance_1s_klines(symbol, limit=limit)
+            if fetched_rows:
+                clean_tuples = [
+                    (int(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5]))
+                    for b in fetched_rows
+                    if len(b) >= 6 and b[4] is not None
+                ]
+                if clean_tuples:
+                    self.db.upsert_ohlcv(cache_source, symbol, timeframe, clean_tuples)
+            merged_1s = self.db.get_ohlcv(cache_source, symbol, timeframe, limit=limit)
+            if merged_1s:
+                return self._rows_to_df(merged_1s)
+
         # Determine how far back to pull from CCXT exchange
-        fetched_rows: list[list[Any]] = []
+        fetched_rows = []
         last_error: Exception | None = None
 
-        for ex_id in self._exchange_order():
+        ex_order = self._exchange_order() if timeframe != "1s" else ["binance"]
+        for ex_id in ex_order:
             try:
                 client = self._get_client(ex_id)
                 if cached_rows and not force_refresh and len(cached_rows) >= limit - 50:
@@ -506,6 +536,148 @@ class MarketDataService:
             syn_asks.append([a_px, a_usd / a_px])
         source_label = "MARKET_QUOTE_BOOK" if (not self.offline_mode and not spec.has_orderbook) else "SYNTHETIC_FALLBACK"
         return _pack_book(syn_bids, syn_asks, source=source_label)
+
+    @staticmethod
+    def _fetch_binance_1s_klines(symbol: str, limit: int = 300) -> list[list[Any]]:
+        """Fetch ultra-fast 1s Spot candles from Binance public REST or Vision mirror."""
+        clean_sym = symbol.upper().replace("/", "").replace("-", "")
+        req_limit = max(60, min(1000, int(limit or 300)))
+        for host in ("https://data-api.binance.vision", "https://api.binance.com"):
+            try:
+                with httpx.Client(timeout=8.0) as http:
+                    resp = http.get(
+                        f"{host}/api/v3/klines",
+                        params={"symbol": clean_sym, "interval": "1s", "limit": req_limit},
+                    )
+                    if resp.status_code == 200:
+                        raw = resp.json()
+                        if isinstance(raw, list) and raw:
+                            return [
+                                [int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
+                                for k in raw
+                                if isinstance(k, list) and len(k) >= 6
+                            ]
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Binance 1s fetch failed from %s for %s: %s", host, symbol, exc)
+        return []
+
+    def fetch_recent_trades(self, symbol: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Fetch recent public market executions (Time & Sales) via CCXT or deterministic fallback."""
+        spec = resolve_instrument(symbol)
+        sym = spec.symbol
+        n = max(5, min(60, int(limit or 40)))
+        if not self.offline_mode and spec.provider == "ccxt":
+            for ex_id in self._exchange_order():
+                try:
+                    client = self._get_client(ex_id)
+                    if hasattr(client, "fetch_trades"):
+                        raw = client.fetch_trades(sym, limit=n)
+                        if raw:
+                            out: list[dict[str, Any]] = []
+                            for t in reversed(raw[-n:]):
+                                ts_ms = int(t.get("timestamp") or int(time.time() * 1000))
+                                px = float(t.get("price") or 0.0)
+                                qty = float(t.get("amount") or 0.0)
+                                if px <= 0 or qty <= 0:
+                                    continue
+                                side_u = "SELL" if str(t.get("side") or "buy").lower() == "sell" else "BUY"
+                                t_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%H:%M:%S")
+                                out.append(
+                                    {
+                                        "id": str(t.get("id") or ts_ms),
+                                        "symbol": sym,
+                                        "price": round(px, 6),
+                                        "qty": round(qty, 6),
+                                        "usd": round(px * qty, 2),
+                                        "side": side_u,
+                                        "ts_ms": ts_ms,
+                                        "time_str": t_str,
+                                    }
+                                )
+                            if out:
+                                return out
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("fetch_trades failed on %s for %s: %s", ex_id, sym, exc)
+
+        # Fallback recent tape anchored to latest price
+        try:
+            ref_px = self.fetch_ticker_price(sym)
+        except Exception:  # noqa: BLE001
+            ref_px = spec.base_synthetic_price
+        rng = np.random.default_rng(int(time.time() // 5) + sum(ord(c) for c in sym))
+        now_ms = int(time.time() * 1000)
+        out_syn: list[dict[str, Any]] = []
+        base_qty = max(0.001, (320.0 if "BTC" in sym else 180.0) / max(ref_px, 1e-6))
+        for idx in range(min(n, 20)):
+            ts_ms = now_ms - idx * 2400
+            px = max(1e-6, ref_px * (1.0 + float(rng.normal(0.0, 0.00025))))
+            qty = max(0.0001, base_qty * float(rng.uniform(0.25, 2.8)))
+            side_u = "BUY" if float(rng.random()) >= 0.48 else "SELL"
+            t_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%H:%M:%S")
+            out_syn.append(
+                {
+                    "id": f"syn_{ts_ms}_{idx}",
+                    "symbol": sym,
+                    "price": round(px, 6),
+                    "qty": round(qty, 6),
+                    "usd": round(px * qty, 2),
+                    "side": side_u,
+                    "ts_ms": ts_ms,
+                    "time_str": t_str,
+                }
+            )
+        return out_syn
+
+    def fetch_ticker_stats(self, symbol: str) -> dict[str, Any]:
+        """Return 24h market stats (high, low, volume USD, change %) for pro ticker bar."""
+        spec = resolve_instrument(symbol)
+        sym = spec.symbol
+        if not self.offline_mode and spec.provider == "ccxt":
+            for ex_id in self._exchange_order():
+                try:
+                    t = self._get_client(ex_id).fetch_ticker(sym)
+                    last_px = float(t.get("last") or t.get("close") or 0.0)
+                    high_px = float(t.get("high") or last_px)
+                    low_px = float(t.get("low") or last_px)
+                    q_vol = float(t.get("quoteVolume") or 0.0)
+                    if q_vol <= 0 and t.get("baseVolume") and last_px > 0:
+                        q_vol = float(t["baseVolume"]) * last_px
+                    chg = t.get("percentage")
+                    return {
+                        "symbol": sym,
+                        "last": round(last_px, 6),
+                        "high_24h": round(high_px, 6),
+                        "low_24h": round(low_px, 6),
+                        "volume_24h_usd": round(q_vol, 2),
+                        "change_24h_pct": round(float(chg), 2) if chg is not None else None,
+                    }
+                except Exception:  # noqa: BLE001
+                    continue
+        cached = self.db.get_ohlcv(self._cache_source_key(sym), sym, "1h", limit=24)
+        if cached:
+            last_c = float(cached[-1]["close"])
+            first_o = float(cached[0]["open"])
+            hi = max(float(r["high"]) for r in cached)
+            lo = min(float(r["low"]) for r in cached)
+            vol_u = sum(float(r["volume"]) * float(r["close"]) for r in cached)
+            chg = ((last_c - first_o) / first_o * 100.0) if first_o > 0 else 0.0
+            return {
+                "symbol": sym,
+                "last": round(last_c, 6),
+                "high_24h": round(hi, 6),
+                "low_24h": round(lo, 6),
+                "volume_24h_usd": round(vol_u, 2),
+                "change_24h_pct": round(chg, 2),
+            }
+        px = spec.base_synthetic_price
+        return {
+            "symbol": sym,
+            "last": px,
+            "high_24h": round(px * 1.015, 6),
+            "low_24h": round(px * 0.985, 6),
+            "volume_24h_usd": 0.0,
+            "change_24h_pct": 0.0,
+        }
 
     @staticmethod
     def _rows_to_df(rows: list[dict[str, Any]]) -> pd.DataFrame:

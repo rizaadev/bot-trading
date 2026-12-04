@@ -116,6 +116,8 @@ class PaperTradingEngine:
             exchange_id=config.exchange_id,
             symbols=config.watchlist_symbols,
             on_tick=self._on_ws_price_tick,
+            on_orderbook=self._on_ws_orderbook,
+            on_trade=self._on_ws_trade,
         )
         active_ex = config.live_exchange if config.execution_mode == "EXCHANGE_LIVE" else config.testnet_exchange
         active_key = (
@@ -509,6 +511,13 @@ class PaperTradingEngine:
                     )
                     await self._broadcast("position_closed", {"symbol": event.symbol, "trade": trade_info})
 
+    async def _on_ws_orderbook(self, symbol: str, ob_snap: dict[str, Any]) -> None:
+        self.latest_orderbooks[symbol] = ob_snap
+        await self._broadcast("orderbook_update", ob_snap)
+
+    async def _on_ws_trade(self, symbol: str, trade_item: dict[str, Any]) -> None:
+        await self._broadcast("market_trade", trade_item)
+
     async def _on_ws_price_tick(
         self, symbol: str, price: float, change_24h_pct: float | None, ts: float
     ) -> None:
@@ -516,6 +525,7 @@ class PaperTradingEngine:
         self.last_prices[symbol] = price
         self.last_price_timestamps[symbol] = ts
         self.last_heartbeat_at = ts
+        stats = self.ws_stream.get_ticker_stats(symbol) or {}
 
         await self._broadcast(
             "price_tick",
@@ -523,6 +533,9 @@ class PaperTradingEngine:
                 "symbol": symbol,
                 "price": round(price, 6),
                 "change_24h_pct": round(change_24h_pct, 2) if change_24h_pct is not None else None,
+                "high_24h": stats.get("high_24h"),
+                "low_24h": stats.get("low_24h"),
+                "volume_24h_usd": stats.get("volume_24h_usd"),
             },
         )
 
@@ -1916,11 +1929,21 @@ class PaperTradingEngine:
         size_multiplier: float = 1.0,
         dry_run: bool = False,
         note: str = "",
+        order_mode: str = "AUTO",
+        limit_price: float | None = None,
     ) -> dict[str, Any]:
         """Preview or execute a manual LONG/SHORT entry guarded strictly by RiskManager."""
         sym_spec = resolve_instrument(symbol)
         sym = sym_spec.symbol
         req_side = "SHORT" if str(side).upper() == "SHORT" else "LONG"
+        clean_omode = str(order_mode or "AUTO").upper()
+        if clean_omode not in ("AUTO", "MARKET", "LIMIT"):
+            clean_omode = "AUTO"
+        eff_limit: float | None = None
+        if clean_omode == "LIMIT":
+            if limit_price is None or float(limit_price) <= 0:
+                raise ValueError("Harga Limit wajib diisi > 0 untuk mode LIMIT.")
+            eff_limit = float(limit_price)
 
         if req_side == "SHORT" and not (self.config.market_type == "futures" and self.config.enable_short_selling):
             raise ValueError("Entry SHORT hanya tersedia saat Market Type = Futures dan Short Selling aktif.")
@@ -1937,6 +1960,7 @@ class PaperTradingEngine:
         live_price = self.market_data.fetch_ticker_price(sym)
         self.last_prices[sym] = live_price
         self.last_price_timestamps[sym] = time.time()
+        ref_px = eff_limit if eff_limit else live_price
 
         # Estimate ATR(14) from OHLCV safely
         high = df["high"].astype(float)
@@ -1948,7 +1972,7 @@ class PaperTradingEngine:
         ).max(axis=1)
         atr_val = float(tr.rolling(14, min_periods=5).mean().iloc[-1])
         if not np.isfinite(atr_val) or atr_val <= 0:
-            atr_val = live_price * 0.015
+            atr_val = ref_px * 0.015
 
         state = self.db.get_account_state()
         current_positions = self.db.get_positions()
@@ -1959,7 +1983,7 @@ class PaperTradingEngine:
         planner = self.risk_manager.plan_short_entry if req_side == "SHORT" else self.risk_manager.plan_long_entry
         plan = planner(
             symbol=sym,
-            market_price=live_price,
+            market_price=ref_px,
             atr=atr_val,
             cash=state["cash"],
             equity=equity,
@@ -1983,9 +2007,11 @@ class PaperTradingEngine:
             "quote_currency": sym_spec.quote_currency,
             "fx_rate": fx_rate,
             "side": req_side,
+            "order_mode": clean_omode,
+            "limit_price": round(eff_limit, 6) if eff_limit else None,
             "leverage": plan.leverage,
             "qty": round(plan.qty, 6),
-            "entry_price": round(plan.entry_price, 6),
+            "entry_price": round(eff_limit or plan.entry_price, 6),
             "stop_loss": round(plan.stop_loss, 6),
             "tp1_price": round(plan.tp1_price, 6),
             "take_profit": round(plan.take_profit, 6),
@@ -2004,16 +2030,17 @@ class PaperTradingEngine:
             for p in current_positions
         )
         if sym_spec.provider != "ccxt":
+            sim_fill_px = eff_limit or plan.entry_price
             fill = OrderExecutionResult(
                 broker_mode="PAPER_LOCAL",
                 exchange="yahoo_paper",
                 symbol=sym,
                 side="SELL" if req_side == "SHORT" else "BUY",
                 qty=plan.qty,
-                fill_price=plan.entry_price,
-                notional=plan.qty * plan.entry_price * fx_rate,
+                fill_price=sim_fill_px,
+                notional=plan.qty * sim_fill_px * fx_rate,
                 fee=plan.fee,
-                slippage_cost=plan.slippage_cost,
+                slippage_cost=0.0 if eff_limit else plan.slippage_cost,
             )
         else:
             fill = self.broker.execute_entry(
@@ -2027,6 +2054,8 @@ class PaperTradingEngine:
                 stop_loss=plan.stop_loss,
                 take_profit=plan.take_profit,
                 current_total_exposure_usd=current_exposure,
+                limit_price=eff_limit,
+                force_order_type=None if clean_omode == "AUTO" else clean_omode,
             )
 
         lev = max(1, int(plan.leverage or 1))
@@ -2090,11 +2119,20 @@ class PaperTradingEngine:
         size_multiplier: float = 1.0,
         dry_run: bool = False,
         note: str = "",
+        order_mode: str = "AUTO",
+        limit_price: float | None = None,
     ) -> dict[str, Any]:
         """Thread/async-safe manual position open/preview serialized against trading cycles."""
         async with self._cycle_lock:
             res = await asyncio.to_thread(
-                self.manual_open_position_sync, symbol, side, size_multiplier, dry_run, note
+                self.manual_open_position_sync,
+                symbol,
+                side,
+                size_multiplier,
+                dry_run,
+                note,
+                order_mode,
+                limit_price,
             )
             if not dry_run:
                 await self._broadcast("position_opened", res)
@@ -2189,30 +2227,64 @@ class PaperTradingEngine:
             "summary": self.get_portfolio_summary(refresh_prices=False),
         }
 
-    def manual_close_position_sync(self, symbol: str) -> dict[str, Any]:
+    def manual_close_position_sync(self, symbol: str, close_ratio: float = 1.0) -> dict[str, Any]:
         sym = normalize_instrument_symbol(symbol)
         pos = self.db.get_position(sym)
         if pos is None:
             raise KeyError(f"Tidak ada posisi aktif untuk {sym}.")
         price = self.market_data.fetch_ticker_price(sym)
         self.last_prices[sym] = price
+        ratio = max(0.05, min(1.0, float(close_ratio or 1.0)))
+        if ratio < 0.99:
+            close_qty = float(pos["qty"]) * ratio
+            rem_qty = float(pos["qty"]) - close_qty
+            rem_notional = rem_qty * price * self._position_fx_rate(pos)
+            # Only perform partial close if remaining position is safely above exchange dust/min notional
+            if rem_qty > 1e-8 and rem_notional >= 5.0:
+                return self._execute_partial_close_sync(
+                    pos=pos,
+                    close_qty=close_qty,
+                    raw_exit_price=price,
+                    new_stop_loss=float(pos["stop_loss"]),
+                    reason="PARTIAL_MANUAL",
+                    mark_tp1_hit=bool(pos.get("tp1_hit")),
+                )
         return self._close_position_sync(pos, price, "MANUAL_CLOSE")
 
-    async def manual_close_position(self, symbol: str) -> dict[str, Any]:
+    async def manual_close_position(self, symbol: str, close_ratio: float = 1.0) -> dict[str, Any]:
         """Thread/async-safe manual position close serialized against trading cycles and WS fills."""
         async with self._cycle_lock:
-            return await asyncio.to_thread(self.manual_close_position_sync, symbol)
+            return await asyncio.to_thread(self.manual_close_position_sync, symbol, close_ratio)
 
     def _partial_close_tp1_sync(self, pos: dict[str, Any], pt: Any) -> dict[str, Any]:
         """Scale out Partial TP1 qty, update position SL to break-even, and log partial trade."""
+        return self._execute_partial_close_sync(
+            pos=pos,
+            close_qty=float(pt.close_qty),
+            raw_exit_price=float(pt.raw_exit_price),
+            new_stop_loss=float(pt.new_stop_loss),
+            reason="PARTIAL_TP1",
+            mark_tp1_hit=True,
+        )
+
+    def _execute_partial_close_sync(
+        self,
+        pos: dict[str, Any],
+        close_qty: float,
+        raw_exit_price: float,
+        new_stop_loss: float,
+        *,
+        reason: str = "PARTIAL_TP1",
+        mark_tp1_hit: bool = True,
+    ) -> dict[str, Any]:
+        """Execute partial position exit, update SL order, and release proportional margin."""
         sym = pos["symbol"]
         pos_side = str(pos.get("side", "LONG")).upper()
         pos_lev = max(1, int(pos.get("leverage", 1) or 1))
         pos_liq = float(pos.get("liquidation_price", 0.0) or 0.0)
         total_qty = float(pos["qty"])
-        close_qty = float(pt.close_qty)
+        close_qty = min(total_qty, max(1e-9, float(close_qty)))
         entry_price = float(pos["entry_price"])
-        raw_exit_price = float(pt.raw_exit_price)
         pos_fx = self._position_fx_rate(pos)
         expected_exit, expected_exit_fee, expected_slip = self.risk_manager.apply_exit_costs(
             raw_exit_price, close_qty, side=pos_side, fx_rate=pos_fx
@@ -2240,13 +2312,14 @@ class PaperTradingEngine:
             order_id = fill.exchange_order_id
             actual_close_qty = min(total_qty, max(0.0, float(fill.qty or close_qty)))
             actual_rem_qty = max(0.0, total_qty - actual_close_qty)
-            new_sl_order_id = self.broker.replace_stop_loss_order(
-                symbol=sym,
-                qty=actual_rem_qty,
-                new_stop_loss=float(pt.new_stop_loss),
-                old_sl_order_id="",
-                pos_side=pos_side,
-            )
+            if actual_rem_qty > 0:
+                new_sl_order_id = self.broker.replace_stop_loss_order(
+                    symbol=sym,
+                    qty=actual_rem_qty,
+                    new_stop_loss=float(new_stop_loss),
+                    old_sl_order_id="",
+                    pos_side=pos_side,
+                )
         else:
             exit_price = expected_exit
             exit_fee = expected_exit_fee
@@ -2254,7 +2327,7 @@ class PaperTradingEngine:
             broker_mode = "PAPER_LOCAL"
             order_id = ""
             actual_close_qty = close_qty
-            actual_rem_qty = float(pt.remaining_qty)
+            actual_rem_qty = max(0.0, total_qty - actual_close_qty)
 
         total_margin = float(pos.get("margin_used", 0.0) or 0.0)
         if total_margin <= 0.0:
@@ -2281,21 +2354,22 @@ class PaperTradingEngine:
             if pos_side == "SHORT"
             else max(float(pos["highest_price"]), raw_exit_price)
         )
+        tag = "[TP1✓ BE]" if reason == "PARTIAL_TP1" else "[PARTIAL]"
         self.db.upsert_position(
             symbol=sym,
             qty=actual_rem_qty,
             entry_price=entry_price,
-            stop_loss=float(pt.new_stop_loss),
+            stop_loss=float(new_stop_loss),
             take_profit=float(pos["take_profit"]),
             highest_price=new_extreme,
             atr_at_entry=float(pos["atr_at_entry"]),
             opened_at=pos["opened_at"],
             ai_log_id=pos.get("ai_log_id"),
-            notes=f"{pos.get('notes', '')} [TP1✓ BE]",
+            notes=f"{pos.get('notes', '')} {tag}".strip(),
             broker_mode=pos_broker_mode,
             exchange_order_id=pos.get("exchange_order_id", ""),
             tp1_price=float(pos.get("tp1_price", 0.0) or 0.0),
-            tp1_hit=True,
+            tp1_hit=bool(mark_tp1_hit),
             initial_qty=float(pos.get("initial_qty") or pos["qty"]),
             sl_order_id=new_sl_order_id,
             tp_order_id=pos.get("tp_order_id", ""),
@@ -2316,7 +2390,7 @@ class PaperTradingEngine:
             slippage_cost=exit_slip,
             realized_pnl=realized_pnl,
             realized_pnl_pct=realized_pnl_pct,
-            reason="PARTIAL_TP1",
+            reason=reason,
             opened_at=pos["opened_at"],
             ai_log_id=pos.get("ai_log_id"),
             broker_mode=broker_mode,
@@ -2329,21 +2403,22 @@ class PaperTradingEngine:
             exit_price=exit_price,
             realized_pnl=realized_pnl,
             realized_pnl_pct=realized_pnl_pct,
-            reason="PARTIAL_TP1_BREAKEVEN",
+            reason="PARTIAL_TP1_BREAKEVEN" if reason == "PARTIAL_TP1" else reason,
             broker_mode=broker_mode,
         )
         return {
             "trade_id": trade_id,
             "symbol": sym,
             "side": pos_side,
-            "qty": round(close_qty, 6),
-            "remaining_qty": round(float(pt.remaining_qty), 6),
-            "new_stop_loss": round(float(pt.new_stop_loss), 4),
+            "partial": True,
+            "qty": round(actual_close_qty, 6),
+            "remaining_qty": round(actual_rem_qty, 6),
+            "new_stop_loss": round(float(new_stop_loss), 4),
             "entry_price": round(entry_price, 4),
             "exit_price": round(exit_price, 4),
             "realized_pnl": round(realized_pnl, 2),
             "realized_pnl_pct": round(realized_pnl_pct, 2),
-            "reason": "PARTIAL_TP1",
+            "reason": reason,
             "broker_mode": broker_mode,
         }
 
@@ -2495,11 +2570,48 @@ class PaperTradingEngine:
             logger.debug("Failed persisting quant telemetry state", exc_info=True)
 
     def get_orderbook_snapshot(self, symbol: str, depth: int = 10) -> dict[str, Any]:
-        """Fetch live (or deterministic fallback) order book snapshot and cache it."""
+        """Return live WS L2 order book snapshot (instant if fresh) or fetch fallback."""
         sym = symbol.upper().strip()
+        ws_ob = self.ws_stream.get_orderbook(sym, depth=depth)
+        if ws_ob is not None and (ws_ob.get("bids") or ws_ob.get("asks")):
+            self.latest_orderbooks[sym] = ws_ob
+            return ws_ob
         ob = self.market_data.fetch_order_book(sym, depth=depth)
         self.latest_orderbooks[sym] = ob
         return ob
+
+    def get_recent_trades_snapshot(self, symbol: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Return live WS public executions combined with REST/synthetic initial tape."""
+        sym = symbol.upper().strip()
+        n = max(5, min(50, int(limit or 40)))
+        ws_tr = self.ws_stream.get_recent_trades(sym, limit=n)
+        if len(ws_tr) >= min(n, 15):
+            return ws_tr
+        rest_tr = self.market_data.fetch_recent_trades(sym, limit=n)
+        seen = {(str(t.get("id")), int(t.get("ts_ms") or 0)) for t in ws_tr}
+        merged = list(ws_tr)
+        for item in rest_tr:
+            key = (str(item.get("id")), int(item.get("ts_ms") or 0))
+            if key not in seen:
+                merged.append(item)
+                seen.add(key)
+        merged.sort(key=lambda x: int(x.get("ts_ms") or 0), reverse=True)
+        return merged[:n]
+
+    def get_ticker_stats_snapshot(self, symbol: str) -> dict[str, Any]:
+        """Return 24h market high/low/volume stats prioritizing live WS quote cache."""
+        sym = symbol.upper().strip()
+        ws_st = self.ws_stream.get_ticker_stats(sym) or {}
+        if ws_st.get("high_24h") and ws_st.get("low_24h"):
+            return {
+                "symbol": sym,
+                "last": ws_st.get("price"),
+                "high_24h": ws_st.get("high_24h"),
+                "low_24h": ws_st.get("low_24h"),
+                "volume_24h_usd": ws_st.get("volume_24h_usd"),
+                "change_24h_pct": ws_st.get("change_24h_pct"),
+            }
+        return self.market_data.fetch_ticker_stats(sym)
 
     def get_quant_telemetry(self, refresh_correlation: bool = False) -> dict[str, Any]:
         """Return live Decision Funnel, Pipeline Status, Strategy Crew, Correlation Matrix & Milestones."""

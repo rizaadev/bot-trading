@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=8.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=8.3" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -310,24 +310,51 @@
                   <option value="SOL/USDT">SOL/USDT</option>
                 </select>
                 <span id="livePriceTag" class="live-price mono">--</span>
+                <span id="ticker24hChg" class="stamp stamp-muted">--</span>
                 <span id="regimePill" class="stamp stamp-muted">REGIME: --</span>
               </div>
 
               <div class="chart-bar-right">
                 <div class="tf-group" role="group" aria-label="Timeframe Grafik">
+                  <button type="button" class="tf-pill mono" data-tf="1s">1s</button>
+                  <button type="button" class="tf-pill mono" data-tf="1m">1m</button>
+                  <button type="button" class="tf-pill mono" data-tf="5m">5m</button>
                   <button type="button" class="tf-pill mono" data-tf="15m">15m</button>
                   <button type="button" class="tf-pill mono active" data-tf="1h">1h</button>
                   <button type="button" class="tf-pill mono" data-tf="4h">4h</button>
+                  <button type="button" class="tf-pill mono" data-tf="1d">1d</button>
+                  <select id="chartTimeframe" class="tf-more-select mono" aria-label="Pilih semua timeframe 1s sampai 1M" title="Timeframe lengkap (1s - 1M)">
+                    <option value="1s">1s</option>
+                    <option value="1m">1m</option>
+                    <option value="3m">3m</option>
+                    <option value="5m">5m</option>
+                    <option value="15m">15m</option>
+                    <option value="30m">30m</option>
+                    <option value="1h" selected>1h</option>
+                    <option value="2h">2h</option>
+                    <option value="4h">4h</option>
+                    <option value="6h">6h</option>
+                    <option value="12h">12h</option>
+                    <option value="1d">1d</option>
+                    <option value="3d">3d</option>
+                    <option value="1w">1w</option>
+                    <option value="1M">1M</option>
+                  </select>
                 </div>
-                <select id="chartTimeframe" class="sr-only-select" aria-hidden="true" tabindex="-1">
-                  <option value="15m">15m</option>
-                  <option value="1h" selected>1h</option>
-                  <option value="4h">4h</option>
-                </select>
 
                 <span class="bar-sep" aria-hidden="true"></span>
-                <span class="legend-key mono"><i class="swatch-tech"></i>EMA 21</span>
-                <span class="legend-key mono"><i class="swatch-accent"></i>EMA 50</span>
+                <label class="chart-ind-toggle mono" title="Tampilkan garis EMA 21 & EMA 50">
+                  <input id="chkChartEma" type="checkbox" checked />
+                  <span><i class="swatch-tech"></i>EMA</span>
+                </label>
+                <label class="chart-ind-toggle mono" title="Tampilkan Bollinger Bands (20,2)">
+                  <input id="chkChartBb" type="checkbox" />
+                  <span>BB</span>
+                </label>
+                <label class="chart-ind-toggle mono" title="Tampilkan garis Entry/SL/TP posisi aktif di grafik">
+                  <input id="chkChartPosLines" type="checkbox" checked />
+                  <span>POS</span>
+                </label>
                 <span class="bar-sep" aria-hidden="true"></span>
 
                 <button id="btnAskGemini" class="btn btn-accent btn-sm" type="button" title="Minta AI menganalisis koin yang sedang tampil">
@@ -340,6 +367,15 @@
               </div>
             </div>
 
+            <!-- Bar Statistik Pasar 24J & Countdown Candle -->
+            <div id="market24hBar" class="mkt-stats-strip mono">
+              <div class="mkt-stat-item"><span>24J HIGH</span><strong id="mkt24hHigh">--</strong></div>
+              <div class="mkt-stat-item"><span>24J LOW</span><strong id="mkt24hLow">--</strong></div>
+              <div class="mkt-stat-item"><span>24J VOLUME</span><strong id="mkt24hVol">--</strong></div>
+              <div class="mkt-stat-item"><span>SPREAD LIVE</span><strong id="mktSpreadTop">--</strong></div>
+              <div class="mkt-stat-item mkt-stat-right"><span>BAR CLOSE</span><strong id="chartBarCountdown" class="text-accent">--:--</strong></div>
+            </div>
+
             <!-- Tiket Open Posisi Manual 1-Klik (Dijaga RiskManager SL/TP1/TP2 Otomatis) -->
             <div id="manualTradeTicket" class="manual-ticket-bar">
               <div class="ticket-controls">
@@ -348,6 +384,12 @@
                   <option value="LONG">BUY / LONG</option>
                   <option value="SHORT">SELL / SHORT (Futures)</option>
                 </select>
+                <select id="manualOrderMode" class="select-input select-xs mono" aria-label="Tipe Order Manual" style="min-width:96px;">
+                  <option value="AUTO" selected>AUTO</option>
+                  <option value="MARKET">MARKET</option>
+                  <option value="LIMIT">LIMIT</option>
+                </select>
+                <input id="manualLimitPrice" type="number" step="any" min="0" class="text-input ticket-limit-input mono hidden" placeholder="Limit Price..." aria-label="Harga Limit Manual" />
                 <select id="manualSizeSelect" class="select-input select-xs mono" aria-label="Skala Porsi Risiko">
                   <option value="0.25">25% Porsi</option>
                   <option value="0.5">50% Porsi</option>
@@ -357,17 +399,32 @@
                 <button id="btnManualOpen" type="button" class="btn btn-primary btn-sm">Open Posisi</button>
               </div>
               <div id="manualTicketPreview" class="ticket-preview mono small text-muted">
-                Klik <strong>Preview SL/TP</strong> untuk simulasi qty, SL, TP1, TP2 &amp; risiko ($) otomatis dari RiskManager.
+                Klik <strong>Preview SL/TP</strong> (atau klik baris harga di Order Book untuk Limit) guna simulasi qty, SL, TP1, TP2 &amp; risiko ($).
               </div>
             </div>
 
             <div class="chart-ob-split">
-              <div id="mainChart" class="chart-canvas chart-canvas-lg"></div>
-              <aside id="miniOrderBookPane" class="ob-side-pane" aria-label="Order Book &amp; Quant Signal">
+              <div class="chart-stage-wrap">
+                <div id="chartCrosshairHud" class="chart-ohlcv-hud mono">O -- · H -- · L -- · C -- · V --</div>
+                <div id="mainChart" class="chart-canvas chart-canvas-lg"></div>
+              </div>
+              <aside id="miniOrderBookPane" class="ob-side-pane" aria-label="Order Book, Recent Trades &amp; Quant Signal">
                 <div class="ob-head">
-                  <span class="ob-title mono">ORDER BOOK DEPTH</span>
-                  <span id="obSpreadBadge" class="stamp stamp-muted">SPR --</span>
+                  <span class="ob-title mono">ORDER BOOK</span>
+                  <div class="ob-head-right">
+                    <select id="obTickGroup" class="ob-group-select mono" title="Grouping ketebalan harga Order Book" aria-label="Grouping Tick Order Book">
+                      <option value="0" selected>Raw</option>
+                      <option value="0.01">0.01</option>
+                      <option value="0.1">0.1</option>
+                      <option value="1">1</option>
+                      <option value="10">10</option>
+                      <option value="50">50</option>
+                      <option value="100">100</option>
+                    </select>
+                    <span id="obSpreadBadge" class="stamp stamp-muted">SPR --</span>
+                  </div>
                 </div>
+                <div class="ob-cols-head mono"><span>HARGA</span><span class="num">SIZE</span><span class="num">TOTAL</span></div>
                 <div id="obAsksList" class="ob-levels ob-asks mono"></div>
                 <div class="ob-mid-bar mono">
                   <span id="obMidPrice">--</span>
@@ -383,7 +440,15 @@
                     <div id="obObiFill" class="ob-obi-fill" style="width:50%;"></div>
                   </div>
                 </div>
-                <div class="ob-quant-box mono">
+                <div class="ob-subtabs mono" role="tablist" aria-label="Panel Tambahan Order Book">
+                  <button type="button" class="ob-subtab-btn active" data-ob-subtab="trades">RECENT TRADES</button>
+                  <button type="button" class="ob-subtab-btn" data-ob-subtab="quant">QUANT SIGNAL</button>
+                </div>
+                <div id="obTradesPanel" class="ob-trades-panel">
+                  <div class="tape-head mono"><span>WAKTU</span><span>HARGA</span><span class="num">QTY</span></div>
+                  <div id="obRecentTradesList" class="ob-trades-list mono"></div>
+                </div>
+                <div id="obQuantPanel" class="ob-quant-box mono hidden">
                   <div class="ob-q-row"><span>BAYES POSTERIOR</span><strong id="qBayesVal">--</strong></div>
                   <div class="ob-q-row"><span>EV_NET / KELLY</span><strong id="qEvVal">--</strong></div>
                   <div class="ob-q-row"><span>VETTING GUARD</span><strong id="qVetVal">--</strong></div>
@@ -686,9 +751,17 @@
                   <label>
                     <span>TIMEFRAME</span>
                     <select id="btTimeframe" class="select-input mono">
+                      <option value="1m">1m</option>
+                      <option value="3m">3m</option>
+                      <option value="5m">5m</option>
                       <option value="15m">15m</option>
+                      <option value="30m">30m</option>
                       <option value="1h" selected>1h</option>
+                      <option value="2h">2h</option>
                       <option value="4h">4h</option>
+                      <option value="6h">6h</option>
+                      <option value="12h">12h</option>
+                      <option value="1d">1d</option>
                     </select>
                   </label>
                   <label>
@@ -838,9 +911,17 @@
                   <label>
                     <span>TIMEFRAME</span>
                     <select id="pfTimeframe" class="select-input mono">
+                      <option value="1m">1m</option>
+                      <option value="3m">3m</option>
+                      <option value="5m">5m</option>
                       <option value="15m">15m</option>
+                      <option value="30m">30m</option>
                       <option value="1h" selected>1h</option>
+                      <option value="2h">2h</option>
                       <option value="4h">4h</option>
+                      <option value="6h">6h</option>
+                      <option value="12h">12h</option>
+                      <option value="1d">1d</option>
                     </select>
                   </label>
                   <label>
@@ -968,9 +1049,15 @@
                   <label>
                     <span>TIMEFRAME</span>
                     <select id="optTimeframe" class="select-input mono">
+                      <option value="5m">5m</option>
                       <option value="15m">15m</option>
+                      <option value="30m">30m</option>
                       <option value="1h" selected>1h</option>
+                      <option value="2h">2h</option>
                       <option value="4h">4h</option>
+                      <option value="6h">6h</option>
+                      <option value="12h">12h</option>
+                      <option value="1d">1d</option>
                     </select>
                   </label>
                   <label>
@@ -1233,9 +1320,17 @@
                   <label>
                     <span>TIMEFRAME</span>
                     <select id="trTimeframe" class="select-input mono">
+                      <option value="1m">1m</option>
+                      <option value="3m">3m</option>
+                      <option value="5m">5m</option>
                       <option value="15m">15m</option>
+                      <option value="30m">30m</option>
                       <option value="1h" selected>1h</option>
+                      <option value="2h">2h</option>
                       <option value="4h">4h</option>
+                      <option value="6h">6h</option>
+                      <option value="12h">12h</option>
+                      <option value="1d">1d</option>
                     </select>
                   </label>
                   <label>
@@ -1582,9 +1677,17 @@
                     <label>
                       <span>TIMEFRAME UTAMA STRATEGI</span>
                       <select id="setTimeframe" class="select-input mono">
+                        <option value="1m">1 Menit (1m)</option>
+                        <option value="3m">3 Menit (3m)</option>
+                        <option value="5m">5 Menit (5m)</option>
                         <option value="15m">15 Menit (15m)</option>
+                        <option value="30m">30 Menit (30m)</option>
                         <option value="1h">1 Jam (1h)</option>
+                        <option value="2h">2 Jam (2h)</option>
                         <option value="4h">4 Jam (4h)</option>
+                        <option value="6h">6 Jam (6h)</option>
+                        <option value="12h">12 Jam (12h)</option>
+                        <option value="1d">1 Hari (1d)</option>
                       </select>
                     </label>
                   </div>
@@ -2001,8 +2104,8 @@
 
   <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/static/sentinel.js?v=8.2"></script>
-  <script src="/static/crew_anim.js?v=8.2"></script>
-  <script src="/static/app.js?v=8.2"></script>
+  <script src="/static/sentinel.js?v=8.3"></script>
+  <script src="/static/crew_anim.js?v=8.3"></script>
+  <script src="/static/app.js?v=8.3"></script>
 </body>
 </html>

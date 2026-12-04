@@ -93,6 +93,12 @@ class ManualEntryRequest(BaseModel):
     size_multiplier: float = Field(default=1.0, gt=0.05, le=1.0)
     dry_run: bool = Field(default=False)
     note: str = Field(default="", max_length=200)
+    order_mode: Literal["AUTO", "MARKET", "LIMIT"] = Field(default="AUTO")
+    limit_price: float | None = Field(default=None, gt=0.0)
+
+
+class ManualCloseRequest(BaseModel):
+    close_ratio: float = Field(default=1.0, ge=0.05, le=1.0)
 
 
 class KillSwitchRequest(BaseModel):
@@ -136,7 +142,7 @@ class SettingsUpdateRequest(BaseModel):
 
     exchange_id: str | None = None
     watchlist: list[str] | None = None
-    timeframe: Literal["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"] | None = None
+    timeframe: Literal["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"] | None = None
     enable_derivatives_features: bool | None = None
     enable_ws_market_stream: bool | None = None
     enable_user_data_ws: bool | None = None

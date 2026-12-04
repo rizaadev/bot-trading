@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -27,6 +27,7 @@ from bot.api.schemas import (
     CycleRequest,
     KillSwitchRequest,
     LoginRequest,
+    ManualCloseRequest,
     ManualEntryRequest,
     OptimizerRequest,
     PasswordChangeRequest,
@@ -46,7 +47,7 @@ from bot.config import (
 )
 from bot.data.derivatives import DerivativesDataService
 from bot.data.instruments import INSTRUMENT_PRESETS, normalize_instrument_symbol, resolve_instrument
-from bot.data.market_data import MarketDataService
+from bot.data.market_data import TIMEFRAME_MS, MarketDataService
 from bot.data.news_feed import NewsFeedService
 from bot.database import Database
 from bot.engine.backtester import run_walk_forward_backtest
@@ -513,6 +514,15 @@ def create_app(
         sym = _normalize_symbol(symbol)
         return await asyncio.to_thread(engine.get_orderbook_snapshot, sym, depth)
 
+    @app.get("/api/market/trades")
+    async def get_market_recent_trades(
+        symbol: str = Query(default="BTC/USDT"),
+        limit: int = Query(default=40, ge=5, le=50),
+    ) -> dict[str, Any]:
+        sym = _normalize_symbol(symbol)
+        trades = await asyncio.to_thread(engine.get_recent_trades_snapshot, sym, limit)
+        return {"symbol": sym, "trades": trades}
+
     @app.get("/api/quant/telemetry")
     async def get_quant_telemetry(refresh_correlation: bool = Query(default=False)) -> dict[str, Any]:
         return await asyncio.to_thread(engine.get_quant_telemetry, refresh_correlation)
@@ -543,6 +553,9 @@ def create_app(
     ) -> dict[str, Any]:
         sym = _normalize_symbol(symbol)
         tf = timeframe or cfg.timeframe
+        if tf not in TIMEFRAME_MS:
+            raise HTTPException(status_code=400, detail=f"Timeframe tidak didukung: {tf}")
+        engine.ws_stream.set_focus_symbol(sym)
         try:
             raw_df = await asyncio.to_thread(market_data.fetch_ohlcv, sym, tf, limit, True, False)
             enriched_df = await asyncio.to_thread(
@@ -577,6 +590,16 @@ def create_app(
             {"time": int(r.timestamp // 1000), "value": round(float(r.ema_50), 6)}
             for r in featured.itertuples(index=False)
             if pd.notna(r.ema_50)
+        ]
+        bb_upper = [
+            {"time": int(r.timestamp // 1000), "value": round(float(r.bb_upper), 6)}
+            for r in featured.itertuples(index=False)
+            if pd.notna(r.bb_upper)
+        ]
+        bb_lower = [
+            {"time": int(r.timestamp // 1000), "value": round(float(r.bb_lower), 6)}
+            for r in featured.itertuples(index=False)
+            if pd.notna(r.bb_lower)
         ]
 
         trades = db.get_trades(limit=50, symbol=sym)
@@ -639,6 +662,8 @@ def create_app(
             "candles": candles,
             "ema21": ema21,
             "ema50": ema50,
+            "bbUpper": bb_upper,
+            "bbLower": bb_lower,
             "markers": markers,
             "technicals": summarize_latest_technicals(featured),
             "derivatives": deriv_snap,
@@ -648,7 +673,9 @@ def create_app(
                 "mean_rev_score": mr_score,
             },
             "latest_scan": engine.latest_scans.get(sym),
-            "orderbook": await asyncio.to_thread(engine.get_orderbook_snapshot, sym, 8),
+            "orderbook": await asyncio.to_thread(engine.get_orderbook_snapshot, sym, 10),
+            "recent_trades": await asyncio.to_thread(engine.get_recent_trades_snapshot, sym, 30),
+            "ticker_24h": await asyncio.to_thread(engine.get_ticker_stats_snapshot, sym),
             "position": pos,
         }
 
@@ -667,6 +694,8 @@ def create_app(
                 size_multiplier=req.size_multiplier,
                 dry_run=req.dry_run,
                 note=req.note,
+                order_mode=req.order_mode,
+                limit_price=req.limit_price,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -675,10 +704,11 @@ def create_app(
         return res
 
     @app.post("/api/positions/{symbol:path}/close")
-    async def close_position(symbol: str) -> dict[str, Any]:
+    async def close_position(symbol: str, req: ManualCloseRequest | None = Body(default=None)) -> dict[str, Any]:
         sym = _normalize_symbol(symbol)
+        ratio = float(req.close_ratio) if req is not None else 1.0
         try:
-            trade = await engine.manual_close_position(sym)
+            trade = await engine.manual_close_position(sym, close_ratio=ratio)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -1316,6 +1346,14 @@ def create_app(
                 msg = await websocket.receive_text()
                 if msg == "ping":
                     await websocket.send_json({"type": "pong"})
+                elif msg.startswith("{"):
+                    try:
+                        import json as _json
+                        cmd = _json.loads(msg)
+                        if isinstance(cmd, dict) and cmd.get("type") == "focus_symbol" and cmd.get("symbol"):
+                            engine.ws_stream.set_focus_symbol(_normalize_symbol(str(cmd["symbol"])))
+                    except Exception:  # noqa: BLE001
+                        pass
         except WebSocketDisconnect:
             ws_manager.disconnect(websocket)
         except Exception:  # noqa: BLE001

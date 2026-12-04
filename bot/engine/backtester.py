@@ -21,14 +21,21 @@ from bot.quant import (
 from bot.risk.risk_manager import RiskManager, RiskParams
 
 BARS_PER_YEAR: dict[str, float] = {
+    "1s": 31_536_000.0,
     "1m": 525_600.0,
+    "3m": 175_200.0,
     "5m": 105_120.0,
     "15m": 35_040.0,
     "30m": 17_520.0,
     "1h": 8_760.0,
     "2h": 4_380.0,
     "4h": 2_190.0,
+    "6h": 1_460.0,
+    "12h": 730.0,
     "1d": 365.0,
+    "3d": 121.7,
+    "1w": 52.0,
+    "1M": 12.0,
 }
 
 
