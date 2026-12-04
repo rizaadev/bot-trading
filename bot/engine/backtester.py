@@ -377,6 +377,7 @@ def simulate_oos_backtest(
                         bar_high=bar_high,
                         side=pos_side,
                         bar_low=bar_low,
+                        fx_rate=fx,
                     )
                     if pt.triggered:
                         tp1_triggered_now = True

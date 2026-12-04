@@ -610,13 +610,15 @@ class ExecutionBroker:
             if hasattr(client, "fetch_orders"):
                 recent = client.fetch_orders(symbol, limit=15) or []
                 for o in reversed(recent):
-                    cid = str(o.get("clientOrderId") or (o.get("info") or {}).get("clientOrderId") or "")
+                    info = o.get("info") or {}
+                    cid = str(o.get("clientOrderId") or info.get("clientOrderId") or info.get("orderLinkId") or "")
                     if cid == client_order_id:
                         return o
             if hasattr(client, "fetch_open_orders"):
                 opens = client.fetch_open_orders(symbol) or []
                 for o in opens:
-                    cid = str(o.get("clientOrderId") or (o.get("info") or {}).get("clientOrderId") or "")
+                    info = o.get("info") or {}
+                    cid = str(o.get("clientOrderId") or info.get("clientOrderId") or info.get("orderLinkId") or "")
                     if cid == client_order_id:
                         return o
         except Exception as exc:  # noqa: BLE001
@@ -675,6 +677,13 @@ class ExecutionBroker:
                         symbol, "limit", side.lower(), self._format_amount(client, symbol, remaining), limit_price, attempt_params
                     )
                     break
+                except (ccxt.NetworkError, ccxt.RequestTimeout, TimeoutError) as exc:
+                    logger.warning("Smart maker timeout on %s (%s); recovering order...", symbol, chase_cid)
+                    recovered = self._recover_order_by_client_id(client, symbol, chase_cid)
+                    if recovered is not None:
+                        placed = recovered
+                        break
+                    logger.debug("Smart maker TIF %s timeout unrecovered for %s: %s", tif, symbol, exc)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Smart maker TIF %s rejected for %s: %s", tif, symbol, exc)
 
@@ -733,6 +742,27 @@ class ExecutionBroker:
                     client.cancel_order(oid, symbol)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("cancel_order during smart maker failed for %s: %s", oid, exc)
+                    # Reconcile last-millisecond fill before retrying or falling back to IOC
+                    if hasattr(client, "fetch_order"):
+                        try:
+                            fo_params = {"acknowledged": True} if self.active_exchange_name == "bybit" else {}
+                            after_cancel = (
+                                client.fetch_order(oid, symbol, fo_params)
+                                if fo_params
+                                else client.fetch_order(oid, symbol)
+                            )
+                            if isinstance(after_cancel, dict):
+                                late_filled = float(after_cancel.get("filled") or 0.0)
+                                delta_filled = max(0.0, late_filled - filled_now)
+                                if delta_filled > 0:
+                                    use_late = min(remaining, delta_filled)
+                                    late_px = float(after_cancel.get("average") or after_cancel.get("price") or limit_price)
+                                    total_filled += use_late
+                                    maker_filled_qty += use_late
+                                    total_cost += use_late * late_px
+                                    remaining = max(0.0, remaining - use_late)
+                        except Exception:  # noqa: BLE001
+                            pass
 
         if remaining > 0:
             rem_qty = self._format_amount(client, symbol, remaining)
@@ -1048,7 +1078,28 @@ class ExecutionBroker:
 
         filled_qty, avg_opt, cost_opt = self._resolve_order_filled(client, ex_symbol, order, precise_qty)
         if filled_qty <= 0.0:
-            filled_qty = precise_qty
+            # Closing an open position MUST NOT fabricate a fill on 0-filled IOC -> retry with reduce-only MARKET
+            try:
+                mkt_order = self._submit_standard_order(
+                    client=client,
+                    symbol=ex_symbol,
+                    side=order_side,
+                    precise_qty=precise_qty,
+                    ref_price=raw_exit_price,
+                    client_order_id=f"{client_oid}_mfb",
+                    reduce_only=(self.market_type == "futures"),
+                    force_ioc=False,
+                )
+                filled_qty, avg_opt, cost_opt = self._resolve_order_filled(client, ex_symbol, mkt_order, precise_qty)
+                if filled_qty > 0.0:
+                    order = mkt_order
+            except Exception as mkt_exc:  # noqa: BLE001
+                logger.warning("Market close fallback failed for %s: %s", ex_symbol, mkt_exc)
+
+        if filled_qty <= 0.0:
+            raise RuntimeError(
+                f"Order penutupan {symbol} tidak terisi (filled=0); posisi lokal dipertahankan agar tidak desinkronisasi."
+            )
         fill_price = avg_opt if (avg_opt and avg_opt > 0) else expected_exit
         notional = cost_opt if (cost_opt and cost_opt > 0) else (filled_qty * fill_price)
         fee_info = order.get("fee") or {}
@@ -1165,11 +1216,18 @@ class ExecutionBroker:
             }
             if self.market_type == "futures":
                 params["reduceOnly"] = True
-                ord_type = "STOP_MARKET"
+                if self.active_exchange_name == "bybit":
+                    # Bybit v5 conditional market stop: triggerDirection 1=rising (SHORT SL), 2=falling (LONG SL)
+                    params["triggerDirection"] = 1 if is_short else 2
+                    params.pop("stopPrice", None)
+                    ord_type = "market"
+                    order = client.create_order(ex_symbol, ord_type, close_side, p_qty, None, params)
+                else:
+                    ord_type = "STOP_MARKET"
+                    order = client.create_order(ex_symbol, ord_type, close_side, p_qty, None, params)
             else:
                 ord_type = "STOP_LOSS_LIMIT"
-
-            order = client.create_order(ex_symbol, ord_type, close_side, p_qty, limit_px, params)
+                order = client.create_order(ex_symbol, ord_type, close_side, p_qty, limit_px, params)
             sl_id = str(order.get("id", ""))
             logger.info(
                 "Placed exchange-native %s SL order %s for %s @ %.4f",
@@ -1246,8 +1304,9 @@ class ExecutionBroker:
             if hasattr(client, "fetch_open_orders"):
                 for pos in local_positions:
                     sym = pos["symbol"]
+                    ex_sym = self._exchange_symbol(client, sym)
                     try:
-                        ords = client.fetch_open_orders(sym) or []
+                        ords = client.fetch_open_orders(ex_sym) or []
                         open_orders_by_sym[sym] = ords
                         total_open_orders += len(ords)
                     except Exception:  # noqa: BLE001
@@ -1258,12 +1317,21 @@ class ExecutionBroker:
             discrepancies: list[str] = []
 
             futures_pos_map: dict[str, dict[str, Any]] = {}
+            futures_positions_fetched = False
             if self.market_type == "futures" and hasattr(client, "fetch_positions"):
                 try:
-                    for fp in client.fetch_positions([p["symbol"] for p in local_positions]) or []:
+                    # Bybit v5 rejects >1 symbol arrays; query all open positions when multiple or on Bybit
+                    if self.active_exchange_name == "bybit" or len(local_positions) != 1:
+                        raw_positions = client.fetch_positions() or []
+                    else:
+                        ex_s0 = self._exchange_symbol(client, local_positions[0]["symbol"])
+                        raw_positions = client.fetch_positions([ex_s0]) or []
+                    futures_positions_fetched = True
+                    for fp in raw_positions:
                         contracts = abs(float(fp.get("contracts") or fp.get("positionAmt") or 0.0))
                         if contracts > 0 and fp.get("symbol"):
-                            futures_pos_map[str(fp["symbol"]).upper()] = fp
+                            norm_key = str(fp["symbol"]).upper().split(":", 1)[0]
+                            futures_pos_map[norm_key] = fp
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("fetch_positions failed during reconcile: %s", exc)
 
@@ -1273,9 +1341,9 @@ class ExecutionBroker:
                 local_qty = float(pos.get("qty", 0.0))
 
                 if self.market_type == "futures":
-                    fp = futures_pos_map.get(sym.upper())
-                    if futures_pos_map or fp is not None:
-                        ex_qty = abs(float((fp or {}).get("contracts") or 0.0))
+                    if futures_positions_fetched:
+                        fp = futures_pos_map.get(sym.upper())
+                        ex_qty = abs(float((fp or {}).get("contracts") or (fp or {}).get("positionAmt") or 0.0))
                         if local_qty > 0 and ex_qty < (local_qty * 0.15):
                             closed_externally.append({"symbol": sym, "side": pos_side, "local_qty": local_qty, "exchange_qty": ex_qty})
                             discrepancies.append(f"{sym} ({pos_side}): posisi futures tertutup di exchange.")

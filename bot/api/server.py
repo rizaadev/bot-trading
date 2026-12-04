@@ -123,6 +123,14 @@ class WebSocketManager:
         for ws in stale:
             self._connections.discard(ws)
 
+    async def close_all(self, code: int = 4401, reason: str = "Session revoked") -> None:
+        for ws in list(self._connections):
+            try:
+                await ws.close(code=code, reason=reason)
+            except Exception:  # noqa: BLE001
+                pass
+            self._connections.discard(ws)
+
 
 def _normalize_symbol(raw: str) -> str:
     return normalize_instrument_symbol(raw)
@@ -439,6 +447,7 @@ def create_app(
         auth_manager.reconfigure(password_hash=new_hash)
         if not offline_mode:
             persist_env_value("AUTH_PASSWORD_HASH", new_hash)
+        await ws_manager.close_all(code=4401, reason="Password changed")
 
         new_token, exp = auth_manager.create_token(auth_manager.username)
         resp = JSONResponse(
@@ -755,10 +764,11 @@ def create_app(
     @app.post("/api/bot/reset")
     async def reset_paper_account(req: ResetAccountRequest) -> dict[str, Any]:
         await engine.pause()
-        db.reset_account(initial_capital=req.initial_capital)
-        engine.latest_scans.clear()
-        engine.funnel_tracker.reset()
-        summary = await asyncio.to_thread(engine.get_portfolio_summary, False)
+        async with engine._cycle_lock:
+            db.reset_account(initial_capital=req.initial_capital)
+            engine.latest_scans.clear()
+            engine.funnel_tracker.reset()
+            summary = await asyncio.to_thread(engine.get_portfolio_summary, False)
         await ws_manager.broadcast({"type": "account_reset", "data": summary})
         return {"status": "reset", "summary": summary}
 
@@ -1019,6 +1029,9 @@ def create_app(
             max_total_drawdown_pct=cfg.max_total_drawdown_pct,
             fee_rate=cfg.fee_rate,
             slippage_rate=cfg.slippage_rate,
+            market_type=cfg.market_type,
+            enable_short_selling=bool(cfg.market_type == "futures" and cfg.enable_short_selling),
+            leverage=cfg.futures_leverage if cfg.market_type == "futures" else 1,
             min_ev_edge_pct=cfg.min_ev_edge_pct,
             kelly_fraction=cfg.kelly_fraction,
         )
@@ -1031,6 +1044,14 @@ def create_app(
             enriched = await asyncio.to_thread(
                 derivatives_service.enrich_ohlcv, raw_df, sym, req.timeframe, use_deriv
             )
+            if cfg.enable_alpha_features and resolve_instrument(sym).asset_class == "crypto" and sym != "BTC/USDT":
+                try:
+                    btc_raw = await asyncio.to_thread(
+                        market_data.fetch_ohlcv, "BTC/USDT", req.timeframe, req.bars, True, False
+                    )
+                    enriched = merge_btc_context_causal(enriched, btc_raw)
+                except Exception:  # noqa: BLE001
+                    pass
             fx_rate = await asyncio.to_thread(market_data.get_quote_to_usd, sym)
             return await asyncio.to_thread(
                 run_walk_forward_optimizer,
@@ -1042,10 +1063,10 @@ def create_app(
                 base_rp,
                 use_regime,
                 5,
-                cfg.enable_ev_gate if req.enable_ev_gate is None else bool(req.enable_ev_gate),
-                cfg.enable_kelly_sizing if req.enable_kelly_sizing is None else bool(req.enable_kelly_sizing),
-                cfg.enable_strategy_crew if req.enable_strategy_crew is None else bool(req.enable_strategy_crew),
-                cfg.enable_bayesian_fusion if req.enable_bayesian_fusion is None else bool(req.enable_bayesian_fusion),
+                use_ev_gate,
+                use_kelly,
+                use_crew,
+                use_bayes,
                 fx_rate,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1129,7 +1150,8 @@ def create_app(
     @app.post("/api/broker/sync-capital")
     async def sync_exchange_capital() -> dict[str, Any]:
         try:
-            res = await asyncio.to_thread(engine.sync_capital_from_exchange_sync)
+            async with engine._cycle_lock:
+                res = await asyncio.to_thread(engine.sync_capital_from_exchange_sync)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -1205,9 +1227,6 @@ def create_app(
         for field_name, env_key in SECRET_ENV_FIELDS.items():
             if field_name in updates:
                 raw_val = str(updates.pop(field_name)).strip()
-                setattr(cfg, field_name, raw_val)
-                if not offline_mode:
-                    persist_env_value(env_key, raw_val)
                 if field_name == "testnet_api_key":
                     if target_ex == "bybit":
                         ex_attr, ex_env = "bybit_testnet_api_key", "BYBIT_TESTNET_API_KEY"
@@ -1228,6 +1247,10 @@ def create_app(
                     setattr(cfg, ex_attr, raw_val)
                     if not offline_mode:
                         persist_env_value(ex_env, raw_val)
+                else:
+                    setattr(cfg, field_name, raw_val)
+                    if not offline_mode:
+                        persist_env_value(env_key, raw_val)
 
         if "telegram_chat_id" in updates and not offline_mode:
             persist_env_value("TELEGRAM_CHAT_ID", str(updates["telegram_chat_id"]).strip())

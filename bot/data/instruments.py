@@ -226,12 +226,13 @@ def normalize_instrument_symbol(raw: str) -> str:
                     clean = f"{left}/{right}"
                     break
 
-    # Concatenated crypto ticker (e.g. BTCUSDT -> BTC/USDT)
+    # Concatenated crypto ticker (e.g. BTCUSDT -> BTC/USDT, EURUSDT -> EUR/USDT)
+    # Only auto-split stablecoin suffixes to avoid breaking equity/LST tickers like STETH or CBETH
     if "/" not in clean and "." not in clean and "=" not in clean and not clean.startswith("^"):
-        for q in CRYPTO_QUOTES:
+        for q in ("USDT", "USDC", "FDUSD", "BUSD"):
             if clean.endswith(q) and len(clean) > len(q) + 1:
                 base = clean[: -len(q)]
-                if base not in FOREX_CURRENCIES and clean not in ETF_TICKERS:
+                if clean not in ETF_TICKERS:
                     return f"{base}/{q}"
 
     return clean

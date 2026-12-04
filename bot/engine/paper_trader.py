@@ -16,7 +16,7 @@ from bot.ai.gemini_validator import GeminiTradeValidator
 from bot.broker.execution import ExecutionBroker, OrderExecutionResult
 from bot.config import BotConfig
 from bot.data.derivatives import DerivativesDataService
-from bot.data.instruments import is_market_open_utc, resolve_instrument
+from bot.data.instruments import is_market_open_utc, normalize_instrument_symbol, resolve_instrument
 from bot.data.market_data import TIMEFRAME_MS, MarketDataService
 from bot.data.news_feed import NewsFeedService
 from bot.data.user_ws_stream import ExchangeUserDataStream, UserExecutionEvent
@@ -677,6 +677,7 @@ class PaperTradingEngine:
                             leverage=int(p.get("leverage", 1) or 1),
                             margin_used=float(p.get("margin_used", 0.0) or 0.0),
                             liquidation_price=float(p.get("liquidation_price", 0.0) or 0.0),
+                            strategy_id=str(p.get("strategy_id") or "TREND_RIDER"),
                         )
 
         rep_dict = report.to_dict()
@@ -819,7 +820,7 @@ class PaperTradingEngine:
         trigger_reason: str = "MANUAL",
     ) -> dict[str, Any]:
         """Train/retrain ensemble model for a symbol and record history in SQLite."""
-        sym = symbol.upper().strip()
+        sym = normalize_instrument_symbol(symbol)
         tf = timeframe or self.config.timeframe
         limit = bars or self.config.history_bars
         df = self._fetch_enriched_ohlcv(sym, tf, limit)
@@ -1005,8 +1006,22 @@ class PaperTradingEngine:
             latest_atr = pos["atr_at_entry"]
             if df is not None and not df.empty:
                 last_bar = df.iloc[-1]
-                bar_low = min(price, float(last_bar["low"]))
-                bar_high = max(price, float(last_bar["high"]))
+                bar_ts_ms = int(last_bar["timestamp"])
+                use_bar_range = True
+                opened_raw = str(pos.get("opened_at") or "").strip()
+                if opened_raw:
+                    try:
+                        opened_dt = datetime.fromisoformat(opened_raw.replace("Z", "+00:00"))
+                        if opened_dt.tzinfo is None:
+                            opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+                        if int(opened_dt.timestamp() * 1000) > bar_ts_ms:
+                            # Position opened inside this candle -> never trigger on pre-entry wicks
+                            use_bar_range = False
+                    except ValueError:
+                        pass
+                if use_bar_range:
+                    bar_low = min(price, float(last_bar["low"]))
+                    bar_high = max(price, float(last_bar["high"]))
 
             sl_hit = (bar_high >= pos["stop_loss"]) if pos_side == "SHORT" else (bar_low <= pos["stop_loss"])
             if sl_hit:
@@ -1024,6 +1039,7 @@ class PaperTradingEngine:
                     bar_high=bar_high,
                     side=pos_side,
                     bar_low=bar_low,
+                    fx_rate=self._position_fx_rate(pos),
                 )
                 if pt.triggered:
                     pt_info = self._partial_close_tp1_sync(pos, pt)
@@ -1717,7 +1733,7 @@ class PaperTradingEngine:
 
     def analyze_symbol_sync(self, symbol: str) -> dict[str, Any]:
         """Force fresh Ensemble + Bayesian Fusion + Vetting + EV/Kelly + Gemini analysis for a single symbol."""
-        sym = symbol.upper().strip()
+        sym = normalize_instrument_symbol(symbol)
         tf = self.config.timeframe
         df = self._fetch_enriched_ohlcv(sym, tf, self.config.history_bars)
         self._last_ohlcv_cache[sym] = df
@@ -2157,7 +2173,7 @@ class PaperTradingEngine:
         }
 
     def manual_close_position_sync(self, symbol: str) -> dict[str, Any]:
-        sym = symbol.upper().strip()
+        sym = normalize_instrument_symbol(symbol)
         pos = self.db.get_position(sym)
         if pos is None:
             raise KeyError(f"Tidak ada posisi aktif untuk {sym}.")
@@ -2205,9 +2221,11 @@ class PaperTradingEngine:
             exit_slip = fill.slippage_cost
             broker_mode = fill.broker_mode
             order_id = fill.exchange_order_id
+            actual_close_qty = min(total_qty, max(0.0, float(fill.qty or close_qty)))
+            actual_rem_qty = max(0.0, total_qty - actual_close_qty)
             new_sl_order_id = self.broker.replace_stop_loss_order(
                 symbol=sym,
-                qty=float(pt.remaining_qty),
+                qty=actual_rem_qty,
                 new_stop_loss=float(pt.new_stop_loss),
                 old_sl_order_id="",
                 pos_side=pos_side,
@@ -2218,19 +2236,21 @@ class PaperTradingEngine:
             exit_slip = expected_slip
             broker_mode = "PAPER_LOCAL"
             order_id = ""
+            actual_close_qty = close_qty
+            actual_rem_qty = float(pt.remaining_qty)
 
         total_margin = float(pos.get("margin_used", 0.0) or 0.0)
         if total_margin <= 0.0:
             total_margin = (total_qty * entry_price * pos_fx) / pos_lev
-        close_frac = min(1.0, close_qty / total_qty) if total_qty > 0 else 1.0
+        close_frac = min(1.0, actual_close_qty / total_qty) if total_qty > 0 else 1.0
         margin_released = total_margin * close_frac
         remaining_margin = max(0.0, total_margin - margin_released)
-        entry_fee = close_qty * entry_price * pos_fx * self.risk_manager.params.fee_rate
+        entry_fee = actual_close_qty * entry_price * pos_fx * self.risk_manager.params.fee_rate
         realized_pnl, realized_pnl_pct = self.risk_manager.compute_pnl(
             side=pos_side,
             entry_price=entry_price,
             exit_price=exit_price,
-            qty=close_qty,
+            qty=actual_close_qty,
             entry_fee=entry_fee,
             exit_fee=exit_fee,
             margin_used=margin_released,
@@ -2246,7 +2266,7 @@ class PaperTradingEngine:
         )
         self.db.upsert_position(
             symbol=sym,
-            qty=float(pt.remaining_qty),
+            qty=actual_rem_qty,
             entry_price=entry_price,
             stop_loss=float(pt.new_stop_loss),
             take_profit=float(pos["take_profit"]),
@@ -2272,7 +2292,7 @@ class PaperTradingEngine:
         trade_id = self.db.insert_trade(
             symbol=sym,
             side=pos_side,
-            qty=close_qty,
+            qty=actual_close_qty,
             entry_price=entry_price,
             exit_price=exit_price,
             fee=entry_fee + exit_fee,

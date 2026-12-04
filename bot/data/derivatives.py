@@ -281,11 +281,14 @@ class DerivativesDataService:
         if not resolve_instrument(sym).has_derivatives:
             snap = {
                 "symbol": sym,
+                "funding_rate": 0.0,
                 "funding_rate_pct": 0.0,
                 "funding_rate_bps": 0.0,
                 "basis_pct": 0.0,
                 "open_interest_usd": 0.0,
+                "oi_change_24h": 0.0,
                 "oi_change_24h_pct": 0.0,
+                "fear_greed_index": 50,
                 "fear_greed_value": 50,
                 "fear_greed_label": "Neutral",
                 "source": "NON_CRYPTO_NEUTRAL",
@@ -297,11 +300,14 @@ class DerivativesDataService:
         if self.offline_mode:
             snap = {
                 "symbol": sym,
+                "funding_rate": 0.0001,
                 "funding_rate_pct": 0.01,
                 "funding_rate_bps": 1.0,
                 "basis_pct": 0.02,
                 "open_interest_usd": 1_250_000_000.0,
+                "oi_change_24h": 0.0185,
                 "oi_change_24h_pct": 1.85,
+                "fear_greed_index": 52,
                 "fear_greed_value": 52,
                 "fear_greed_label": "Neutral",
                 "source": "OFFLINE_SYNTHETIC",
@@ -362,11 +368,14 @@ class DerivativesDataService:
 
         snap = {
             "symbol": sym,
+            "funding_rate": round(funding_pct / 100.0, 6),
             "funding_rate_pct": round(funding_pct, 4),
             "funding_rate_bps": round(funding_pct * 100.0, 2),
             "basis_pct": round(basis_pct, 4),
             "open_interest_usd": round(oi_usd, 2),
+            "oi_change_24h": round(oi_change_24h / 100.0, 4),
             "oi_change_24h_pct": round(oi_change_24h, 2),
+            "fear_greed_index": fng_val,
             "fear_greed_value": fng_val,
             "fear_greed_label": fng_label,
             "source": "LIVE_PUBLIC_API" if live_ok else "DEGRADED_FALLBACK",

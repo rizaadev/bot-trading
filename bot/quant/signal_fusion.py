@@ -86,6 +86,8 @@ def bayesian_fuse_probability(
     # 2. Derivatives Funding Rate (contrarian at extremes, mild confirmation in healthy zone)
     if derivatives:
         fr_raw = derivatives.get("funding_rate")
+        if fr_raw is None and derivatives.get("funding_rate_pct") is not None:
+            fr_raw = float(derivatives["funding_rate_pct"]) / 100.0
         if fr_raw is not None:
             try:
                 fr = float(fr_raw)
@@ -120,13 +122,19 @@ def bayesian_fuse_probability(
 
         # 3. Open Interest 24h change evidence
         oi_raw = derivatives.get("oi_change_24h")
+        if oi_raw is None and derivatives.get("oi_change_24h_pct") is not None:
+            oi_raw = float(derivatives["oi_change_24h_pct"]) / 100.0
         if oi_raw is not None:
             try:
                 oi_chg = float(oi_raw)
                 if math.isfinite(oi_chg) and abs(oi_chg) >= 0.03:
                     if oi_chg >= 0.18:
-                        fr_val = float(derivatives.get("funding_rate") or 0.0)
-                        delta_oi = -0.14 if fr_val >= 0 else 0.10
+                        fr_fallback = (
+                            float(derivatives["funding_rate_pct"]) / 100.0
+                            if derivatives.get("funding_rate") is None and derivatives.get("funding_rate_pct") is not None
+                            else float(derivatives.get("funding_rate") or 0.0)
+                        )
+                        delta_oi = -0.14 if fr_fallback >= 0 else 0.10
                         oi_note = f"OI surge +{oi_chg * 100:.1f}% (leverage crowding)"
                     else:
                         prior_dir = 1.0 if prior >= 0.5 else -1.0
@@ -148,6 +156,8 @@ def bayesian_fuse_probability(
 
         # 4. Fear & Greed Index contrarian extremes
         fng_raw = derivatives.get("fear_greed_index")
+        if fng_raw is None:
+            fng_raw = derivatives.get("fear_greed_value")
         if fng_raw is not None:
             try:
                 fng = float(fng_raw)

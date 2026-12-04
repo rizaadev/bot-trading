@@ -1537,15 +1537,19 @@ function renderSummary(s) {
         const stratBadge = p.strategy_id
           ? `<span class="stamp stamp-tech" style="margin-left:4px;">${escapeHtml(p.strategy_id)}</span>`
           : "";
+        const qCur = p.quote_currency || inferQuoteCurrency(p.symbol);
+        const tp1Fmt = p.tp1_price && Number(p.tp1_price) > 0
+          ? `<span class="${p.tp1_hit ? "text-pos" : "text-muted"}">${fmtPrice(p.tp1_price, qCur)}${p.tp1_hit ? "✓" : ""}</span>`
+          : `--`;
         return `
-          <tr data-pos-sym="${escapeHtml(p.symbol)}" data-side="${pSide}" data-entry="${Number(p.entry_price)}" data-qty="${Number(p.qty)}" data-sl="${slPx}" data-tp="${tpPx}" data-lev="${pLev}" data-broker="${escapeHtml(p.broker_mode || "")}">
+          <tr data-pos-sym="${escapeHtml(p.symbol)}" data-side="${pSide}" data-entry="${Number(p.entry_price)}" data-qty="${Number(p.qty)}" data-sl="${slPx}" data-tp="${tpPx}" data-lev="${pLev}" data-qcur="${escapeHtml(qCur)}" data-broker="${escapeHtml(p.broker_mode || "")}">
             <td><strong class="mono">${escapeHtml(p.symbol)}</strong> ${sideBadge}${stratBadge}</td>
             <td>${brokerBadge}</td>
             <td class="mono num">${Number(p.qty).toFixed(6)}</td>
-            <td class="mono num">${fmtPrice(p.entry_price)}</td>
-            <td class="mono num pos-mark-cell">${fmtPrice(p.mark_price)}</td>
+            <td class="mono num">${fmtPrice(p.entry_price, qCur)}</td>
+            <td class="mono num pos-mark-cell">${fmtPrice(p.mark_price, qCur)}</td>
             <td class="mono small">
-              <div><span class="text-neg">${fmtPrice(p.stop_loss)}</span> / ${tp1Display} / <span class="text-pos">${fmtPrice(p.take_profit)}</span></div>
+              <div><span class="text-neg">${fmtPrice(p.stop_loss, qCur)}</span> / ${tp1Fmt} / <span class="text-pos">${fmtPrice(p.take_profit, qCur)}</span></div>
               <div class="pos-prox-track" title="Jarak SL → TP2 (${proxPct.toFixed(0)}%)">
                 <div class="pos-prox-fill" style="width:${proxPct.toFixed(1)}%;background:${proxColor};"></div>
               </div>
@@ -2067,9 +2071,10 @@ function populateSettingsForm(cfg) {
 
   const tnBadge = $("testnetKeyStatus");
   const exchLabel = (cfg.testnet_exchange || "binance").toUpperCase();
+  const liveExchLabel = (cfg.live_exchange || "binance").toUpperCase();
   if (cfg.execution_mode === "EXCHANGE_LIVE") {
     tnBadge.className = "stamp stamp-neg";
-    tnBadge.textContent = `${exchLabel} LIVE`;
+    tnBadge.textContent = `${liveExchLabel} LIVE`;
   } else if (cfg.execution_mode === "EXCHANGE_TESTNET") {
     tnBadge.className = "stamp stamp-pos";
     tnBadge.textContent = `${exchLabel} TESTNET`;
@@ -2345,10 +2350,13 @@ async function loadMarketChart() {
     const deriv = data.derivatives || {};
     const reg = data.regime || {};
 
+    const qCur = data.instrument?.quote_currency || inferQuoteCurrency(sym);
     if (tech.close) {
       state.quoteMeta[sym] = {
         price: tech.close,
         changePct: computeCandleDeltaPct(data.candles),
+        badge: data.instrument?.badge || inferInstrumentBadge(sym),
+        quoteCurrency: qCur,
       };
       renderSidebarWatchlist(state.summary?.watchlist || ["BTC/USDT", "ETH/USDT", "SOL/USDT"], state.summary?.latest_scans || []);
       if (state.sentinel && typeof state.sentinel.setTelemetryContext === "function") {
@@ -2364,7 +2372,7 @@ async function loadMarketChart() {
       }
     }
 
-    $("livePriceTag").textContent = fmtPrice(tech.close);
+    $("livePriceTag").textContent = fmtPrice(tech.close, qCur);
     const regPill = $("regimePill");
     const regName = reg.current || "SIDEWAYS";
     regPill.textContent = regName;
@@ -2703,11 +2711,12 @@ function connectWebSocket() {
           }
         }
         const safeSymSel = CSS.escape(symbol);
+        const tickCur = state.quoteMeta[symbol]?.quoteCurrency || inferQuoteCurrency(symbol);
         const row = document.querySelector(`.watch-row[data-watch-sym="${safeSymSel}"]`);
         if (row) {
           const pEl = row.querySelector(".watch-price");
           if (pEl) {
-            pEl.textContent = fmtPrice(price);
+            pEl.textContent = fmtPrice(price, tickCur);
             triggerPriceFlash(pEl, dir);
           }
           const cEl = row.querySelector(".watch-chg");
@@ -2721,17 +2730,19 @@ function connectWebSocket() {
           const entry = Number(posRow.dataset.entry || 0);
           const qty = Number(posRow.dataset.qty || 0);
           const pSide = String(posRow.dataset.side || "LONG").toUpperCase();
+          const pLev = Math.max(1, Number(posRow.dataset.lev || 1));
+          const posCur = posRow.dataset.qcur || tickCur;
           const slPx = Number(posRow.dataset.sl || 0);
           const tpPx = Number(posRow.dataset.tp || 0);
           const markEl = posRow.querySelector(".pos-mark-cell");
           const upnlEl = posRow.querySelector(".pos-upnl-cell");
           if (markEl) {
-            markEl.textContent = fmtPrice(price);
+            markEl.textContent = fmtPrice(price, posCur);
             triggerPriceFlash(markEl, dir);
           }
           if (upnlEl && entry > 0 && qty > 0) {
             const uPnl = pSide === "SHORT" ? (entry - price) * qty : (price - entry) * qty;
-            const uPct = pSide === "SHORT" ? ((entry - price) / entry) * 100 : ((price - entry) / entry) * 100;
+            const uPct = (pSide === "SHORT" ? ((entry - price) / entry) * 100 : ((price - entry) / entry) * 100) * pLev;
             const cls = uPnl >= 0 ? "text-pos" : "text-neg";
             upnlEl.className = `mono num pos-upnl-cell ${cls}`;
             upnlEl.textContent = `${uPnl >= 0 ? "+" : ""}${fmtUsd(uPnl)} (${fmtPct(uPct)})`;
@@ -2777,8 +2788,16 @@ function connectWebSocket() {
         pushSentinelTape(stage || "ACTIVITY", message || `Memproses ${symbol || "watchlist"}...`, "accent");
         updateSentinelClock();
         if (window.AegisAudio) window.AegisAudio.play("scan");
-      } else if (msg.type === "init" || msg.type === "status" || msg.type === "kill_switch" || msg.type === "account_reset") {
+      } else if (
+        msg.type === "init" ||
+        msg.type === "status" ||
+        msg.type === "summary" ||
+        msg.type === "kill_switch" ||
+        msg.type === "account_reset"
+      ) {
         renderSummary(msg.data);
+      } else if (msg.type === "reconciliation") {
+        await refreshLiveViews(false);
       } else if (
         msg.type === "cycle_complete" ||
         msg.type === "position_closed" ||
@@ -3532,6 +3551,8 @@ function bindEvents() {
     if ($("setFuturesLev")) $("setFuturesLev").value = 2;
     if ($("setEnableShort")) $("setEnableShort").checked = true;
     if ($("setOrderType")) $("setOrderType").value = "SMART_MAKER";
+    syncSettingsToggleDependencies();
+    markSettingsDirty(true);
     toast("Preset 2-Way Futures (2x · LONG+SHORT · SMART_MAKER) diisi. Pastikan saldo USDT Futures Testnet tersedia lalu klik Save.", "info");
   });
 

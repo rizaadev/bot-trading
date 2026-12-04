@@ -45,7 +45,7 @@ class UserExecutionEvent:
 
 
 def _normalize_raw_symbol(raw: str) -> str:
-    clean = raw.strip().upper()
+    clean = raw.strip().upper().split(":", 1)[0]
     if "/" in clean:
         return clean
     for quote in ("USDT", "USDC", "BUSD", "FDUSD"):
@@ -164,7 +164,13 @@ def parse_bybit_private_event(payload: dict[str, Any]) -> list[UserExecutionEven
         for item in data:
             exec_qty = float(item.get("execQty") or 0.0)
             leaves_qty = float(item.get("leavesQty") or 0.0)
+            order_qty = float(item.get("orderQty") or 0.0)
             status = "FILLED" if leaves_qty <= 0 and exec_qty > 0 else "PARTIALLY_FILLED"
+            # On final fill of a multi-fill execution, report cumulative orderQty so closing checks match position qty
+            cum_filled = order_qty if (status == "FILLED" and order_qty >= exec_qty) else exec_qty
+            stop_type = str(item.get("stopOrderType") or "").strip().upper()
+            raw_ord_type = str(item.get("orderType") or "").strip().upper()
+            eff_ord_type = stop_type if (stop_type and stop_type != "UNKNOWN") else raw_ord_type
             events.append(
                 UserExecutionEvent(
                     event_type="ORDER_UPDATE",
@@ -173,9 +179,9 @@ def parse_bybit_private_event(payload: dict[str, Any]) -> list[UserExecutionEven
                     side=str(item.get("side") or "").upper(),
                     order_id=str(item.get("orderId") or ""),
                     client_order_id=str(item.get("orderLinkId") or ""),
-                    order_type=str(item.get("orderType") or "").upper(),
+                    order_type=eff_ord_type,
                     status=status,
-                    filled_qty=exec_qty,
+                    filled_qty=cum_filled,
                     last_fill_qty=exec_qty,
                     avg_price=float(item.get("execPrice") or 0.0),
                     fee=float(item.get("execFee") or 0.0),
@@ -479,6 +485,10 @@ class ExchangeUserDataStream:
 
         async with websockets.connect(ws_url, ping_interval=20, ping_timeout=15, open_timeout=10) as ws:
             await ws.send(json.dumps({"op": "auth", "args": [self.api_key, expires, signature]}))
+            auth_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            auth_ack = json.loads(auth_raw)
+            if not auth_ack.get("success", False):
+                raise RuntimeError(f"Bybit Private WS auth rejected: {auth_ack.get('ret_msg') or auth_ack}")
             await ws.send(json.dumps({"op": "subscribe", "args": ["execution", "wallet"]}))
             self.connected = True
             self.last_error = None

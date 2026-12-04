@@ -61,7 +61,8 @@ def compute_ai_veto_scorecard(
         key = (sym, tf)
         if key in ohlcv_cache:
             return ohlcv_cache[key]
-        rows = db.get_ohlcv(market_data.exchange_id, sym, tf, limit=1500)
+        src_key = market_data._cache_source_key(sym) if hasattr(market_data, "_cache_source_key") else market_data.exchange_id
+        rows = db.get_ohlcv(src_key, sym, tf, limit=1500)
         if not rows:
             try:
                 df = market_data.fetch_ohlcv(sym, timeframe=tf, limit=500, use_cache=True)

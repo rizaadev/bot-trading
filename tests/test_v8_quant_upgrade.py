@@ -976,6 +976,129 @@ def test_bybit_futures_symbol_mapping_and_unfilled_ioc_protection():
     assert res.status == "PHANTOM_SYNC_CLOSED"
 
 
+def test_audit_fixes_derivatives_keys_directional_heat_bybit_sl_reconcile_and_user_ws(tmp_path):
+    from bot.ai.gemini_validator import _classify_cooldown_seconds
+    from bot.broker.execution import ExecutionBroker
+    from bot.data.derivatives import DerivativesDataService
+    from bot.data.user_ws_stream import parse_bybit_private_event
+    from bot.quant import VettingThresholds, evaluate_pre_trade_vetting, select_crew_strategy
+    from bot.risk.risk_manager import RiskManager, RiskParams
+
+    # 1. Derivatives live snapshot includes canonical decimal keys for Bayesian/Vetting/Crew
+    db = Database(tmp_path / "audit_deriv.db")
+    ds = DerivativesDataService(db=db, offline_mode=True)
+    snap = ds.fetch_live_snapshot("BTC/USDT", "1h")
+    assert snap["funding_rate"] == 0.0001
+    assert snap["oi_change_24h"] == 0.0185
+    assert snap["fear_greed_index"] == 52
+
+    # Vetting and Crew also respect percentage-only legacy dicts defensively
+    vet_block = evaluate_pre_trade_vetting(
+        "BTC/USDT",
+        "LONG",
+        derivatives={"funding_rate_pct": 0.25},
+        thresholds=VettingThresholds(max_abs_funding_rate=0.0015),
+    )
+    assert vet_block.passed is False
+    crew = select_crew_strategy("SIDEWAYS", "BUY", derivatives={"funding_rate_pct": -0.08, "fear_greed_value": 18})
+    assert crew.strategy_id == "DERIVATIVES_CONTRARIAN"
+
+    # 2. Profitable trailing stops locked past entry must contribute 0 risk heat
+    rm = RiskManager(RiskParams(max_portfolio_heat_pct=0.05))
+    heat_res = rm.evaluate_correlation_and_heat(
+        candidate_symbol="SOL/USDT",
+        candidate_side="LONG",
+        candidate_returns=None,
+        open_positions=[
+            {"symbol": "BTC/USDT", "side": "LONG", "qty": 1.0, "entry_price": 50000.0, "stop_loss": 55000.0},
+            {"symbol": "ETH/USDT", "side": "SHORT", "qty": 10.0, "entry_price": 3000.0, "stop_loss": 2600.0},
+        ],
+        returns_by_symbol={},
+        equity=10000.0,
+    )
+    assert heat_res.allowed is True
+    assert heat_res.portfolio_heat_pct == 0.0
+
+    # 3. Bybit Futures native SL passes triggerDirection (2=falling LONG, 1=rising SHORT) & price=None
+    class FakeBybitSL:
+        markets = {"BTC/USDT:USDT": {"limits": {"amount": {"min": 0.001}}}}
+
+        def __init__(self, open_positions=None):
+            self.sl_calls = []
+            self._open_positions = open_positions if open_positions is not None else []
+
+        def create_order(self, sym, ord_type, side, qty, price, params):
+            self.sl_calls.append((sym, ord_type, side, qty, price, params))
+            return {"id": f"sl_{len(self.sl_calls)}"}
+
+        def fetch_balance(self):
+            return {"total": {"USDT": 10000.0}, "free": {"USDT": 9000.0}}
+
+        def fetch_open_orders(self, sym):
+            return []
+
+        def fetch_positions(self, symbols=None):
+            assert symbols is None  # Bybit must call without multi-symbol array
+            return list(self._open_positions)
+
+    fake_bybit = FakeBybitSL(open_positions=[{"symbol": "BTC/USDT:USDT", "contracts": 0.03}])
+    br_bybit = ExecutionBroker(
+        mode="EXCHANGE_TESTNET",
+        testnet_exchange="bybit",
+        api_key="k",
+        api_secret="s",
+        market_type="futures",
+        enable_exchange_native_sl_tp=True,
+        injected_client=fake_bybit,
+    )
+    p_long = br_bybit.place_protective_orders("BTC/USDT", 0.03, 48000.0, pos_side="LONG")
+    p_short = br_bybit.place_protective_orders("BTC/USDT", 0.03, 52000.0, pos_side="SHORT")
+    assert p_long["sl_order_id"] == "sl_1" and p_short["sl_order_id"] == "sl_2"
+    assert fake_bybit.sl_calls[0][0] == "BTC/USDT:USDT"
+    assert fake_bybit.sl_calls[0][1] == "market" and fake_bybit.sl_calls[0][4] is None
+    assert fake_bybit.sl_calls[0][5]["triggerDirection"] == 2
+    assert fake_bybit.sl_calls[1][5]["triggerDirection"] == 1
+
+    # 4. Reconcile Futures normalizes BTC/USDT:USDT -> BTC/USDT and detects full external closure when []
+    rec_ok = br_bybit.reconcile_portfolio(
+        [{"symbol": "BTC/USDT", "side": "LONG", "qty": 0.03, "sl_order_id": "sl_1"}], 9000.0
+    )
+    assert rec_ok.closed_externally == []
+    fake_bybit._open_positions = []
+    rec_closed = br_bybit.reconcile_portfolio(
+        [{"symbol": "BTC/USDT", "side": "LONG", "qty": 0.03, "sl_order_id": "sl_1"}], 9000.0
+    )
+    assert len(rec_closed.closed_externally) == 1
+
+    # 5. Bybit User WS parser handles :USDT, stopOrderType=StopLoss, and cumulative orderQty on final fill
+    evs = parse_bybit_private_event(
+        {
+            "topic": "execution",
+            "data": [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "Sell",
+                    "orderId": "o1",
+                    "orderType": "Market",
+                    "stopOrderType": "StopLoss",
+                    "orderQty": "0.03",
+                    "execQty": "0.01",
+                    "leavesQty": "0",
+                    "execPrice": "48000",
+                }
+            ],
+        }
+    )
+    assert len(evs) == 1
+    assert evs[0].symbol == "BTC/USDT"
+    assert evs[0].order_type == "STOPLOSS"
+    assert evs[0].filled_qty == 0.03
+
+    # 6. HTTP 404 model_not_found receives long 30-min cooldown instead of 45s spam
+    assert _classify_cooldown_seconds(RuntimeError("HTTP 404: model_not_found")) == 1800.0
+
+
+
 
 
 

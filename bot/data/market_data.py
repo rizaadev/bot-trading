@@ -116,6 +116,7 @@ class MarketDataService:
         self._clients: dict[str, ccxt.Exchange] = {}
         self._quote_cache: dict[str, tuple[float, float]] = {}
         self._fx_cache: dict[str, tuple[float, float]] = {}
+        self._yahoo_fetch_ts: dict[tuple[str, str], float] = {}
 
     def _cache_source_key(self, symbol: str) -> str:
         spec = resolve_instrument(symbol)
@@ -198,7 +199,16 @@ class MarketDataService:
             return cached[0]
 
         rate = OFFLINE_QUOTE_USD_RATES.get(cur, 1.0)
-        if not self.offline_mode:
+        if cur in ("BTC", "ETH", "BNB", "SOL"):
+            fallback_crypto = {"BTC": 65000.0, "ETH": 3200.0, "BNB": 620.0, "SOL": 160.0}[cur]
+            if self.offline_mode:
+                rate = fallback_crypto
+            else:
+                try:
+                    rate = self.fetch_ticker_price(f"{cur}/USDT")
+                except Exception:  # noqa: BLE001
+                    rate = fallback_crypto
+        elif not self.offline_mode:
             try:
                 payload = self._yahoo_chart_request(f"USD{cur}=X", "1h", "5d")
                 res = (payload.get("chart") or {}).get("result") or []
@@ -264,11 +274,18 @@ class MarketDataService:
         now_ms = int(time.time() * 1000)
 
         fresh_window_ms = step_ms if spec.is_24_7 else (step_ms if is_market_open_utc(spec) else max(step_ms, 900_000))
+        last_yahoo_ts = self._yahoo_fetch_ts.get((symbol, timeframe), 0.0)
+        yahoo_offhours_fresh = (
+            spec.provider == "yahoo"
+            and not is_market_open_utc(spec)
+            and last_yahoo_ts > 0.0
+            and (time.time() - last_yahoo_ts) < 900.0
+        )
         if (
             use_cache
             and not force_refresh
             and len(cached_rows) >= min(limit, 300 if spec.provider == "yahoo" else limit)
-            and (now_ms - int(cached_rows[-1]["timestamp"])) < fresh_window_ms
+            and ((now_ms - int(cached_rows[-1]["timestamp"])) < fresh_window_ms or yahoo_offhours_fresh)
         ):
             return self._rows_to_df(cached_rows[-limit:])
 
@@ -278,6 +295,7 @@ class MarketDataService:
                 clean_tuples = self._fetch_yahoo_ohlcv_tuples(yahoo_sym, timeframe, limit)
                 if clean_tuples:
                     self.db.upsert_ohlcv(cache_source, symbol, timeframe, clean_tuples)
+                    self._yahoo_fetch_ts[(symbol, timeframe)] = time.time()
                 merged = self.db.get_ohlcv(cache_source, symbol, timeframe, limit=limit)
                 if merged:
                     return self._rows_to_df(merged)

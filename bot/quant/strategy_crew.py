@@ -115,8 +115,14 @@ def map_regime_to_strategy(
 ) -> str:
     """Assign a specialist Crew strategy based on market regime and derivatives setup."""
     if derivatives:
-        fr = float(derivatives.get("funding_rate") or 0.0)
-        fng = float(derivatives.get("fear_greed_index") or 50.0)
+        fr_raw = derivatives.get("funding_rate")
+        if fr_raw is None and derivatives.get("funding_rate_pct") is not None:
+            fr_raw = float(derivatives["funding_rate_pct"]) / 100.0
+        fng_raw = derivatives.get("fear_greed_index")
+        if fng_raw is None:
+            fng_raw = derivatives.get("fear_greed_value")
+        fr = float(fr_raw or 0.0)
+        fng = float(fng_raw if fng_raw is not None else 50.0)
         # Derivatives Contrarian fires when signal aligns with a squeeze/capitulation setup
         if signal == "BUY" and (fr <= -0.0005 or fng <= 22.0):
             return "DERIVATIVES_CONTRARIAN"

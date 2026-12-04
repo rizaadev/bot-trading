@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -349,7 +350,7 @@ class TelegramCommandBot:
                             f"• <code>{p['symbol']}</code> PnL: <code>${float(tr.get('realized_pnl', 0)):+,.2f} ({float(tr.get('realized_pnl_pct', 0)):+.2f}%)</code>"
                         )
                     except Exception as exc:  # noqa: BLE001
-                        closed_lines.append(f"• <code>{p['symbol']}</code> gagal: {exc}")
+                        closed_lines.append(f"• <code>{html.escape(p['symbol'])}</code> gagal: {html.escape(str(exc))}")
                 return "\n".join(closed_lines)
 
             from bot.data.instruments import normalize_instrument_symbol
@@ -358,14 +359,14 @@ class TelegramCommandBot:
             try:
                 tr = await self.engine.manual_close_position(sym)
                 return (
-                    f"<b>Octaviq // CLOSED {sym}</b>\n"
+                    f"<b>Octaviq // CLOSED {html.escape(sym)}</b>\n"
                     f"Exit: <code>{tr.get('exit_price')}</code>\n"
                     f"Realized PnL: <b>${float(tr.get('realized_pnl', 0)):+,.2f} ({float(tr.get('realized_pnl_pct', 0)):+.2f}%)</b>"
                 )
             except KeyError:
-                return f"Tidak ada posisi aktif untuk <code>{sym}</code>."
+                return f"Tidak ada posisi aktif untuk <code>{html.escape(sym)}</code>."
             except Exception as exc:  # noqa: BLE001
-                return f"Gagal menutup <code>{sym}</code>: {exc}"
+                return f"Gagal menutup <code>{html.escape(sym)}</code>: {html.escape(str(exc))}"
 
         if cmd == "/preset":
             from bot.data.instruments import INSTRUMENT_PRESETS
@@ -422,10 +423,10 @@ class TelegramCommandBot:
                     auc = float((res.get("metrics") or {}).get("oos_roc_auc", 0.0))
                     lines.append(f"• <code>{sym}</code> — OOS ROC-AUC: <code>{auc:.3f}</code>")
                 except Exception as exc:  # noqa: BLE001
-                    lines.append(f"• <code>{sym}</code> gagal: {exc}")
+                    lines.append(f"• <code>{html.escape(sym)}</code> gagal: {html.escape(str(exc))}")
             return "\n".join(lines)
 
-        return f"Perintah tidak dikenal: <code>{cmd}</code>. Kirim <code>/help</code> untuk daftar perintah."
+        return f"Perintah tidak dikenal: <code>{html.escape(cmd)}</code>. Kirim <code>/help</code> untuk daftar perintah."
 
     async def process_updates_once(self) -> int:
         """Fetch pending Telegram updates once and process any authorized commands."""

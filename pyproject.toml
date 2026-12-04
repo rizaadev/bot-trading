@@ -1,6 +1,6 @@
 [project]
 name = "octaviq-bot"
-version = "7.1.0"
+version = "7.3.0"
 description = "Octaviq — Hybrid AI Crypto Quant Trading Terminal (LightGBM + XGBoost Ensemble, Gemini 4 Interactions API, Kinetic Sentinel MK-VIII & Multi-Exchange Execution)"
 requires-python = ">=3.11"
 

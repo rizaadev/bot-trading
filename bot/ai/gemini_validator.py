@@ -184,6 +184,10 @@ def _classify_cooldown_seconds(exc: Exception, retry_after: float | None = None)
         for tok in (
             "401",
             "403",
+            "404",
+            "model_not_found",
+            "does not exist",
+            "unavailable for free",
             "api_key_invalid",
             "invalid_api_key",
             "authentication_error",

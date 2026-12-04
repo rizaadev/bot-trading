@@ -73,6 +73,8 @@ class MLSignalSnapshot:
     bar_timestamp: int = 0
     meta_confidence: float = 0.5
     calibrated: bool = False
+    effective_buy_threshold: float = 0.56
+    effective_sell_threshold: float = 0.42
 
 
 class ConstantProbModel:
@@ -711,4 +713,6 @@ class SignalModelManager:
             bar_timestamp=int(latest_df["timestamp"].iloc[0]),
             meta_confidence=meta_confidence,
             calibrated=bool(getattr(model, "calibrated", bundle.get("metrics", {}).get("calibrated", False))),
+            effective_buy_threshold=float(regime_dec.effective_buy_threshold),
+            effective_sell_threshold=float(regime_dec.effective_sell_threshold),
         )

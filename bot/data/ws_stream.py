@@ -139,13 +139,15 @@ class ExchangeWebSocketStream:
                 self.connected = False
                 self.active_provider = "polling_only"
                 self.last_error = None
-                done, _ = await asyncio.wait(
+                done, pending = await asyncio.wait(
                     [
                         asyncio.create_task(self._stop_event.wait()),
                         asyncio.create_task(self._reconnect_event.wait()),
                     ],
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                for task in pending:
+                    task.cancel()
                 for task in done:
                     task.result()
                 continue

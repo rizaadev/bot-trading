@@ -441,6 +441,7 @@ class RiskManager:
         bar_high: float,
         side: str = "LONG",
         bar_low: float | None = None,
+        fx_rate: float = 1.0,
     ) -> PartialTPCheck:
         """Check whether Partial TP1 should scale out part of position & move SL to Break-Even."""
         is_short = str(side).upper() == "SHORT"
@@ -465,12 +466,13 @@ class RiskManager:
             ):
                 return PartialTPCheck(triggered=False, new_stop_loss=current_stop_loss)
 
+        fx = max(1e-9, float(fx_rate or 1.0))
         ratio = float(min(0.80, max(0.10, self.params.partial_tp_ratio)))
         close_qty = qty * ratio
         remaining_qty = qty - close_qty
         if (
-            close_qty * tp1_price < self.params.min_order_notional
-            or remaining_qty * tp1_price < self.params.min_order_notional
+            close_qty * tp1_price * fx < self.params.min_order_notional
+            or remaining_qty * tp1_price * fx < self.params.min_order_notional
         ):
             return PartialTPCheck(triggered=False, new_stop_loss=current_stop_loss)
 
@@ -629,12 +631,15 @@ class RiskManager:
     ) -> CorrelationGuardResult:
         """Protect against concentrated correlated bets and excessive open stop-loss portfolio heat."""
         fx_map = fx_rates_by_symbol or {}
-        total_risk_usd = sum(
-            float(p.get("qty", 0.0))
-            * abs(float(p.get("entry_price", 0.0)) - float(p.get("stop_loss", 0.0)))
-            * max(1e-9, float(fx_map.get(str(p.get("symbol", "")).upper(), 1.0)))
-            for p in open_positions
-        )
+        total_risk_usd = 0.0
+        for p in open_positions:
+            p_side = "SHORT" if str(p.get("side", "LONG")).upper() == "SHORT" else "LONG"
+            p_entry = float(p.get("entry_price", 0.0))
+            p_sl = float(p.get("stop_loss", 0.0))
+            # Profitable trailing stops locked past entry carry zero downside risk heat
+            downside_dist = max(0.0, p_sl - p_entry) if p_side == "SHORT" else max(0.0, p_entry - p_sl)
+            p_fx = max(1e-9, float(fx_map.get(str(p.get("symbol", "")).upper(), 1.0)))
+            total_risk_usd += float(p.get("qty", 0.0)) * downside_dist * p_fx
         portfolio_heat = total_risk_usd / max(float(equity), 1e-9)
 
         if not self.params.enable_correlation_guard:

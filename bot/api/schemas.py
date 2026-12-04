@@ -136,7 +136,7 @@ class SettingsUpdateRequest(BaseModel):
 
     exchange_id: str | None = None
     watchlist: list[str] | None = None
-    timeframe: str | None = None
+    timeframe: Literal["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"] | None = None
     enable_derivatives_features: bool | None = None
     enable_ws_market_stream: bool | None = None
     enable_user_data_ws: bool | None = None
@@ -214,11 +214,6 @@ class SettingsUpdateRequest(BaseModel):
     enable_partial_tp: bool | None = None
     partial_tp_ratio: float | None = Field(default=None, ge=0.10, le=0.80)
     atr_tp1_mult: float | None = Field(default=None, ge=0.5, le=8.0)
-    allow_short: bool | None = None
-    enable_ev_gate: bool | None = None
-    enable_kelly_sizing: bool | None = None
-    enable_strategy_crew: bool | None = None
-    enable_bayesian_fusion: bool | None = None
     move_sl_to_breakeven_on_tp1: bool | None = None
     max_daily_loss_pct: float | None = Field(default=None, gt=0.005, le=0.50)
     max_total_drawdown_pct: float | None = Field(default=None, gt=0.01, le=0.80)

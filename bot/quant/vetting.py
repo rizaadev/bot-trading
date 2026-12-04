@@ -147,8 +147,14 @@ def evaluate_pre_trade_vetting(
 
     # 4. Deterministic Extreme Funding & OI Guard
     if derivatives:
-        fr = float(derivatives.get("funding_rate") or 0.0)
-        oi_chg = float(derivatives.get("oi_change_24h") or 0.0)
+        fr_raw = derivatives.get("funding_rate")
+        if fr_raw is None and derivatives.get("funding_rate_pct") is not None:
+            fr_raw = float(derivatives["funding_rate_pct"]) / 100.0
+        oi_raw = derivatives.get("oi_change_24h")
+        if oi_raw is None and derivatives.get("oi_change_24h_pct") is not None:
+            oi_raw = float(derivatives["oi_change_24h_pct"]) / 100.0
+        fr = float(fr_raw or 0.0)
+        oi_chg = float(oi_raw or 0.0)
         funding_ok = True
         if clean_side == "LONG" and fr > thr.max_abs_funding_rate:
             funding_ok = False

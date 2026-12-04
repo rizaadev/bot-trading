@@ -319,7 +319,7 @@ def run_portfolio_backtest(
             current_day = bar_day
             open_val = sum(
                 float(pos.get("margin_used", 0.0))
-                + (float(aligned[sym_u].loc[ts_ms, "open"]) - pos["entry_price"]) * pos["qty"]
+                + (float(aligned[sym_u].loc[ts_ms, "open"]) - pos["entry_price"]) * pos["qty"] * fx_map.get(sym_u, 1.0)
                 for sym_u, pos in positions.items()
             )
             day_start_equity = cash + open_val
@@ -443,6 +443,7 @@ def run_portfolio_backtest(
                     tp1_hit=pos["tp1_hit"],
                     qty=pos["qty"],
                     bar_high=bar_high,
+                    fx_rate=fx_map.get(sym_u, 1.0),
                 )
                 if pt.triggered:
                     tp1_triggered_now = True

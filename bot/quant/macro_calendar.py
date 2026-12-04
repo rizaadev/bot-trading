@@ -170,7 +170,7 @@ def evaluate_macro_event_guard(
     upcoming = [
         ev.to_dict(now)
         for ev in all_events
-        if (ev.timestamp_utc >= now - timedelta(minutes=bm)) and (ev.timestamp_utc <= horizon_end)
+        if _applies(ev) and (ev.timestamp_utc >= now - timedelta(minutes=bm)) and (ev.timestamp_utc <= horizon_end)
     ][:6]
 
     if not enabled:
