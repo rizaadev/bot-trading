@@ -385,9 +385,9 @@ def test_api_v7_static_assets_no_resize_observer_on_canvas(tmp_path: Path):
         assert "btnThemeToggle" in html
         assert 'id="tab-portfolio"' in html
         assert 'id="tab-intelligence"' in html
-        assert "/static/sentinel.js?v=7.5" in html
-        assert "/static/app.js?v=7.5" in html
-        assert "/static/styles.css?v=7.5" in html
+        assert "/static/sentinel.js?v=7.6" in html
+        assert "/static/app.js?v=7.6" in html
+        assert "/static/styles.css?v=7.6" in html
 
     sentinel_src = Path("web/static/sentinel.js").read_text(encoding="utf-8")
     assert "ResizeObserver" not in sentinel_src

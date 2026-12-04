@@ -711,6 +711,10 @@ def test_settings_form_has_no_hidden_step_validation_trap():
         if mx is not None and val is not None:
             assert Decimal(val) <= Decimal(mx)
 
+    app_js = Path("web/static/app.js").read_text(encoding="utf-8")
+    drift_block = app_js.split("function renderDriftOverview(drift)")[1].split("function renderModels(models)")[0]
+    assert "s.quant_telemetry" not in drift_block
+
 
 
 

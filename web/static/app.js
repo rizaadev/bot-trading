@@ -1837,9 +1837,6 @@ function renderDriftOverview(drift) {
       )
       .join("");
   }
-  if (s.quant_telemetry) {
-    renderQuantTelemetry(s.quant_telemetry);
-  }
 }
 
 function renderModels(models) {
