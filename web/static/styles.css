@@ -1900,11 +1900,404 @@ html, body {
   }
 }
 
+/* ==================== v7.3 QUANT TELEMETRY (ORDERBOOK, FUNNEL, CREW, RUIN CONE, MILESTONES) ==================== */
+
+.chart-ob-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 288px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.ob-side-pane {
+  border-left: 1px solid var(--border-hairline);
+  background: var(--bg-void);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ob-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ob-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted);
+}
+
+.ob-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+}
+
+.ob-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 2px 5px;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.ob-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.ob-bar-ask { background: var(--neg-soft); }
+.ob-bar-bid { background: var(--pos-soft); }
+
+.ob-row span {
+  position: relative;
+  z-index: 1;
+}
+
+.ob-mid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 6px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ob-obi-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ob-obi-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+}
+
+.ob-obi-track {
+  height: 5px;
+  background: var(--neg-soft);
+  border: 1px solid var(--border-hairline);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.ob-obi-fill {
+  height: 100%;
+  background: var(--pos);
+  transition: width 0.25s ease;
+}
+
+.ob-quant-box {
+  margin-top: auto;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10.5px;
+}
+
+.ob-q-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ob-q-row span {
+  color: var(--ink-muted);
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+}
+
+.ob-q-row strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Decision Funnel */
+.funnel-grid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.funnel-step {
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.funnel-step-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.funnel-step-val {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  line-height: 1.15;
+}
+
+.funnel-step-sub {
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.funnel-step-bar {
+  height: 4px;
+  background: var(--bg-surface);
+  border-radius: 2px;
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.funnel-step-fill {
+  height: 100%;
+  background: var(--tech);
+  transition: width 0.3s ease;
+}
+
+.funnel-step.is-exec .funnel-step-fill { background: var(--pos); }
+.funnel-step.is-exec .funnel-step-val { color: var(--pos); }
+
+.funnel-rejections {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+}
+
+/* Pipeline Status Strip & Strategy Crew */
+.pipeline-strip-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pipe-cell {
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pipe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.pipe-name {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--ink-secondary);
+}
+
+.pipe-detail {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.crew-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.crew-card {
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.crew-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.crew-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.crew-role {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.crew-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 7px;
+  font-size: 10.5px;
+}
+
+.crew-stat-cell span {
+  display: block;
+  font-size: 9px;
+  color: var(--ink-muted);
+}
+
+.crew-stat-cell strong {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.crew-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+/* Monte Carlo Ruin Cone SVG */
+.mc-cone-wrap {
+  margin-top: 12px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  padding: 10px 12px;
+}
+
+.mc-cone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.mc-cone-svg {
+  width: 100%;
+  height: 170px;
+  display: block;
+}
+
+/* Equity Milestones & Drawdown Safety Bar */
+.milestone-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.milestone-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.milestone-track-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ms-node {
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ms-node.reached {
+  border-color: var(--pos-border);
+  background: var(--pos-soft);
+}
+
+.ms-bar-track {
+  height: 7px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.ms-bar-fill {
+  height: 100%;
+  background: var(--pos);
+  transition: width 0.3s ease;
+}
+
+.ms-bar-fill.is-dd {
+  background: var(--neg);
+}
+
 /* ==================== RESPONSIVE BREAKPOINTS ==================== */
 
 @media (max-width: 1180px) {
   .view-sub { display: none; }
   .sentinel-strip-grid { grid-template-columns: 1fr; }
+  .chart-ob-split { grid-template-columns: 1fr; }
+  .ob-side-pane { border-left: none; border-top: 1px solid var(--border-hairline); }
+  .funnel-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .pipeline-strip-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .crew-cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 1024px) {
@@ -1930,4 +2323,6 @@ html, body {
   .command-bar { padding: 8px 14px; flex-wrap: wrap; }
   .telemetry-matrix { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-col, .three-col, .form-grid-4 { grid-template-columns: 1fr; }
+  .funnel-grid, .pipeline-strip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .crew-cards-grid, .milestone-track-row { grid-template-columns: 1fr; }
 }

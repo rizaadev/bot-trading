@@ -473,6 +473,74 @@ function resizeCharts() {
 
 /* ==================== Shared Render Helpers ==================== */
 
+function buildMonteCarloFanSvg(mc) {
+  const fan = Array.isArray(mc?.percentile_fan) ? mc.percentile_fan : [];
+  if (fan.length < 2) return "";
+  const w = 680;
+  const h = 170;
+  const padL = 56;
+  const padR = 16;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const allVals = fan.flatMap((pt) => [pt.p05, pt.p25, pt.p50, pt.p75, pt.p95].map(Number)).filter(Number.isFinite);
+  if (!allVals.length) return "";
+  const initVal = Number(fan[0]?.p50 || allVals[0] || 10000);
+  const minV = Math.min(...allVals, initVal) * 0.992;
+  const maxV = Math.max(...allVals, initVal) * 1.008;
+  const spanV = Math.max(1e-6, maxV - minV);
+  const maxStep = Math.max(1, fan.length - 1);
+
+  const sx = (i) => padL + (i / maxStep) * plotW;
+  const sy = (v) => padT + plotH - ((Number(v) - minV) / spanV) * plotH;
+
+  const polyBand = (upperKey, lowerKey) => {
+    const top = fan.map((pt, i) => `${sx(i).toFixed(1)},${sy(pt[upperKey]).toFixed(1)}`).join(" ");
+    const bot = fan
+      .slice()
+      .reverse()
+      .map((pt, ri) => `${sx(fan.length - 1 - ri).toFixed(1)},${sy(pt[lowerKey]).toFixed(1)}`)
+      .join(" ");
+    return `${top} ${bot}`;
+  };
+  const linePts = (key) => fan.map((pt, i) => `${sx(i).toFixed(1)},${sy(pt[key]).toFixed(1)}`).join(" ");
+
+  const yInit = sy(initVal).toFixed(1);
+  const yTop = sy(maxV).toFixed(1);
+  const yMid = sy((maxV + minV) / 2).toFixed(1);
+  const yBot = sy(minV).toFixed(1);
+
+  return `
+    <div class="mc-cone-wrap">
+      <div class="mc-cone-head mono">
+        <span>FORWARD MONTE CARLO RUIN CONE (P05 · P25 · P50 · P75 · P95)</span>
+        <span>
+          <span class="text-pos">P50 ${fmtUsd(mc.median_final_equity)}</span> ·
+          <span class="text-neg">P05 ${fmtUsd(mc.p05_final_equity)}</span>
+        </span>
+      </div>
+      <svg class="mc-cone-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Monte Carlo Ruin Cone">
+        <line x1="${padL}" y1="${yTop}" x2="${w - padR}" y2="${yTop}" stroke="var(--border-hairline)" stroke-width="1" />
+        <line x1="${padL}" y1="${yMid}" x2="${w - padR}" y2="${yMid}" stroke="var(--border-hairline)" stroke-width="1" />
+        <line x1="${padL}" y1="${yBot}" x2="${w - padR}" y2="${yBot}" stroke="var(--border-hairline)" stroke-width="1" />
+        <line x1="${padL}" y1="${yInit}" x2="${w - padR}" y2="${yInit}" stroke="var(--accent)" stroke-dasharray="4 3" stroke-width="1" opacity="0.7" />
+        <polygon points="${polyBand("p95", "p05")}" fill="var(--tech)" opacity="0.13" />
+        <polygon points="${polyBand("p75", "p25")}" fill="var(--pos)" opacity="0.18" />
+        <polyline points="${linePts("p95")}" fill="none" stroke="var(--pos)" stroke-width="1" opacity="0.55" />
+        <polyline points="${linePts("p05")}" fill="none" stroke="var(--neg)" stroke-width="1.2" opacity="0.8" />
+        <polyline points="${linePts("p50")}" fill="none" stroke="var(--pos)" stroke-width="2" />
+        <text x="${padL - 5}" y="${Number(yTop) + 4}" text-anchor="end" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">${fmtCompactUsd(maxV)}</text>
+        <text x="${padL - 5}" y="${Number(yMid) + 4}" text-anchor="end" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">${fmtCompactUsd((maxV + minV) / 2)}</text>
+        <text x="${padL - 5}" y="${Number(yBot) + 3}" text-anchor="end" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">${fmtCompactUsd(minV)}</text>
+        <text x="${padL}" y="${h - 5}" fill="var(--ink-muted)" font-size="9" font-family="var(--font-mono)">T+0</text>
+        <text x="${w - padR}" y="${h - 5}" text-anchor="end" fill="var(--ink-muted)" font-size="9" font-family="var(--font-mono)">T+${fan[fan.length - 1].step} TRADES</text>
+      </svg>
+    </div>
+  `;
+}
+
 function renderMonteCarloGrid(containerEl, mc, badgeEl = null) {
   if (!mc || !mc.available) {
     if (badgeEl) {
@@ -517,7 +585,310 @@ function renderMonteCarloGrid(containerEl, mc, badgeEl = null) {
         <div class="mc-range-median" style="left:${medPct.toFixed(1)}%;"></div>
       </div>
     </div>
+    ${buildMonteCarloFanSvg(mc)}
   `;
+}
+
+function renderMiniOrderBook(ob, scan = null) {
+  const asksEl = $("obAsksList");
+  const bidsEl = $("obBidsList");
+  if (!asksEl || !bidsEl) return;
+
+  if (!ob || (!ob.bids?.length && !ob.asks?.length)) {
+    asksEl.innerHTML = `<div class="text-muted small">Memuat order book...</div>`;
+    bidsEl.innerHTML = "";
+  } else {
+    const asks = (ob.asks || []).slice(0, 5).reverse();
+    const bids = (ob.bids || []).slice(0, 5);
+    const maxUsd = Math.max(
+      1,
+      ...asks.map((x) => Number(x.usd || 0)),
+      ...bids.map((x) => Number(x.usd || 0))
+    );
+
+    asksEl.innerHTML = asks
+      .map((lv) => {
+        const pct = Math.min(100, (Number(lv.usd || 0) / maxUsd) * 100);
+        return `<div class="ob-row"><div class="ob-bar ob-bar-ask" style="width:${pct.toFixed(1)}%"></div><span class="text-neg">${fmtPrice(lv.price)}</span><span class="text-muted">${fmtCompactUsd(lv.usd)}</span></div>`;
+      })
+      .join("");
+
+    bidsEl.innerHTML = bids
+      .map((lv) => {
+        const pct = Math.min(100, (Number(lv.usd || 0) / maxUsd) * 100);
+        return `<div class="ob-row"><div class="ob-bar ob-bar-bid" style="width:${pct.toFixed(1)}%"></div><span class="text-pos">${fmtPrice(lv.price)}</span><span class="text-muted">${fmtCompactUsd(lv.usd)}</span></div>`;
+      })
+      .join("");
+
+    const sprPct = Number(ob.spread_pct || 0) * 100;
+    const sprBadge = $("obSpreadBadge");
+    if (sprBadge) {
+      sprBadge.textContent = `SPR ${sprPct.toFixed(3)}%`;
+      sprBadge.className = `stamp ${sprPct > 0.35 ? "stamp-neg" : sprPct > 0.15 ? "stamp-warn" : "stamp-pos"}`;
+    }
+    if ($("obMidPrice")) $("obMidPrice").textContent = fmtPrice(ob.mid_price);
+    const obi = Number(ob.obi || 0);
+    const obiEl = $("obObiText");
+    if (obiEl) {
+      obiEl.textContent = `OBI ${obi >= 0 ? "+" : ""}${obi.toFixed(2)}`;
+      obiEl.className = obi > 0.1 ? "text-pos" : obi < -0.1 ? "text-neg" : "text-muted";
+    }
+    if ($("obBidDepth")) $("obBidDepth").textContent = fmtCompactUsd(ob.bid_depth_usd);
+    if ($("obAskDepth")) $("obAskDepth").textContent = fmtCompactUsd(ob.ask_depth_usd);
+    const bidShare = Math.max(5, Math.min(95, ((obi + 1) / 2) * 100));
+    if ($("obObiFill")) $("obObiFill").style.width = `${bidShare.toFixed(1)}%`;
+  }
+
+  // Quant signal summary (Bayesian + EV/Kelly + Vetting + Crew)
+  const bayesEl = $("qBayesVal");
+  const evEl = $("qEvVal");
+  const vetEl = $("qVetVal");
+  const crewEl = $("qCrewVal");
+  if (scan && scan.bayesian) {
+    const b = scan.bayesian;
+    const priorPct = (Number(b.prior_prob || 0) * 100).toFixed(1);
+    const postPct = (Number(b.posterior_prob || 0) * 100).toFixed(1);
+    if (bayesEl) {
+      bayesEl.textContent = `${priorPct}% → ${postPct}%`;
+      bayesEl.className = Number(b.prob_delta || 0) >= 0 ? "text-pos" : "text-neg";
+    }
+  } else if (bayesEl) {
+    bayesEl.textContent = "AWAITING SCAN";
+    bayesEl.className = "text-muted";
+  }
+
+  if (scan && scan.ev_evaluation) {
+    const ev = scan.ev_evaluation;
+    const evPct = Number(ev.expected_value_pct || 0);
+    if (evEl) {
+      evEl.textContent = `${evPct >= 0 ? "+" : ""}${evPct.toFixed(2)}% · ${Number(ev.kelly_size_multiplier || 1).toFixed(2)}x`;
+      evEl.className = ev.approved ? "text-pos" : "text-neg";
+    }
+  } else if (evEl) {
+    evEl.textContent = "--";
+    evEl.className = "text-muted";
+  }
+
+  if (scan && scan.vetting) {
+    const v = scan.vetting;
+    if (vetEl) {
+      vetEl.textContent = v.passed ? "PASSED" : "BLOCKED";
+      vetEl.className = v.passed ? "text-pos" : "text-neg";
+      vetEl.title = v.summary || "";
+    }
+  } else if (vetEl) {
+    vetEl.textContent = "--";
+    vetEl.className = "text-muted";
+  }
+
+  if (crewEl) {
+    crewEl.textContent = scan?.crew_strategy || "--";
+    crewEl.className = scan?.crew_strategy ? "text-accent" : "text-muted";
+  }
+}
+
+function renderQuantTelemetry(qt) {
+  if (!qt) return;
+
+  // 1. Decision Funnel
+  const funnel = qt.funnel;
+  const funnelEl = $("decisionFunnelBar");
+  if (funnel && funnelEl) {
+    const stages = funnel.stages || [];
+    const maxSess = Math.max(1, ...stages.map((st) => Number(st.session || 0)));
+    if ($("funnelCyclesBadge")) $("funnelCyclesBadge").textContent = `${funnel.cycles_count || 0} SIKLUS`;
+    if ($("funnelPassBadge")) {
+      const pr = Number(funnel.pass_rate_pct || 0);
+      $("funnelPassBadge").textContent = `PASS: ${pr.toFixed(1)}%`;
+    }
+    funnelEl.innerHTML = stages
+      .map((st) => {
+        const w = Math.max(st.session > 0 ? 8 : 0, Math.min(100, (Number(st.session || 0) / maxSess) * 100));
+        const isExec = st.key === "executed";
+        return `
+          <div class="funnel-step ${isExec ? "is-exec" : ""}">
+            <span class="funnel-step-label mono">${escapeHtml(st.label)}</span>
+            <strong class="funnel-step-val mono">${Number(st.session || 0)}</strong>
+            <span class="funnel-step-sub mono">SIKLUS: ${Number(st.last_cycle || 0)}</span>
+            <div class="funnel-step-bar"><div class="funnel-step-fill" style="width:${w.toFixed(1)}%"></div></div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const rejRow = $("funnelRejectionsRow");
+    const rejEntries = Object.entries(funnel.rejections || {});
+    if (rejRow) {
+      if (rejEntries.length) {
+        rejRow.classList.remove("hidden");
+        rejRow.innerHTML =
+          `<span class="text-muted">PENOLAKAN SESI:</span>` +
+          rejEntries
+            .slice(0, 6)
+            .map(([k, v]) => `<span class="stamp stamp-warn">${escapeHtml(k)}: ${v}</span>`)
+            .join("");
+      } else {
+        rejRow.classList.add("hidden");
+      }
+    }
+  }
+
+  // 2. Pipeline Status Strip
+  const pipeEl = $("pipelineStripGrid");
+  if (pipeEl && Array.isArray(qt.pipeline_status)) {
+    pipeEl.innerHTML = qt.pipeline_status
+      .map((m) => {
+        const st = String(m.status || "IDLE").toUpperCase();
+        const stCls =
+          st === "OK" ? "stamp-pos" : st === "BLOCKED" ? "stamp-neg" : st === "WARN" ? "stamp-warn" : "stamp-muted";
+        return `
+          <div class="pipe-cell">
+            <div class="pipe-head">
+              <span class="pipe-name mono">${escapeHtml(m.label)}</span>
+              <span class="stamp ${stCls}">${escapeHtml(st)}</span>
+            </div>
+            <div class="pipe-detail mono" title="${escapeHtml(m.detail)}">${escapeHtml(m.symbol)} · ${escapeHtml(m.detail)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  // 3. Multi-Strategy Crew Cards
+  const crewEl = $("strategyCrewGrid");
+  if (crewEl && Array.isArray(qt.strategy_crew)) {
+    const activeCnt = qt.strategy_crew.filter((c) => c.status === "ACTIVE").length;
+    if ($("crewActiveBadge")) {
+      $("crewActiveBadge").textContent = `${activeCnt}/${qt.strategy_crew.length} CREW ACTIVE`;
+      $("crewActiveBadge").className = `stamp ${activeCnt === qt.strategy_crew.length ? "stamp-pos" : "stamp-warn"}`;
+    }
+    crewEl.innerHTML = qt.strategy_crew
+      .map((c) => {
+        const stCls = c.status === "ACTIVE" ? "stamp-pos" : c.status === "THROTTLED" ? "stamp-warn" : "stamp-neg";
+        const pnlCls = Number(c.total_pnl || 0) >= 0 ? "text-pos" : "text-neg";
+        const tags =
+          (c.holding_symbols && c.holding_symbols.length
+            ? `HOLD: ${c.holding_symbols.join(", ")}`
+            : c.watching_symbols && c.watching_symbols.length
+            ? `WATCH: ${c.watching_symbols.join(", ")}`
+            : "SCANNING");
+        return `
+          <div class="crew-card">
+            <div class="crew-card-top">
+              <div>
+                <div class="crew-name mono">${escapeHtml(c.name)}</div>
+                <div class="crew-role">${escapeHtml(c.role)}</div>
+              </div>
+              <span class="stamp ${stCls}">${escapeHtml(c.status)}</span>
+            </div>
+            <div class="crew-stats mono">
+              <div class="crew-stat-cell"><span>SLEEVE</span><strong>${c.sleeve_weight_pct}%</strong></div>
+              <div class="crew-stat-cell"><span>WIN RATE</span><strong>${Number(c.win_rate_pct || 0).toFixed(0)}%</strong></div>
+              <div class="crew-stat-cell"><span>REALIZED</span><strong class="${pnlCls}">${Number(c.total_pnl || 0) >= 0 ? "+" : ""}${fmtUsd(c.total_pnl)}</strong></div>
+            </div>
+            <div class="crew-foot mono">
+              <span>${c.trades} TRADES · ${c.effective_size_mult}x</span>
+              <span class="text-accent">${escapeHtml(tags)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  // 4. Equity Milestones & Drawdown Safety Buffer
+  const ms = qt.equity_milestones;
+  const msEl = $("equityMilestonesBox");
+  if (ms && msEl) {
+    if ($("milestoneMultBadge")) {
+      $("milestoneMultBadge").textContent = `${Number(ms.current_multiple || 1).toFixed(2)}x`;
+      $("milestoneMultBadge").className = `stamp ${ms.current_multiple >= 1 ? "stamp-pos" : "stamp-warn"}`;
+    }
+    const nodesHtml = (ms.milestones || [])
+      .map(
+        (n) => `
+        <div class="ms-node mono ${n.reached ? "reached" : ""}">
+          <span class="small ${n.reached ? "text-pos" : "text-muted"}">${escapeHtml(n.label)} ${n.reached ? "✓" : ""}</span>
+          <strong>${fmtUsd(n.target_equity)}</strong>
+        </div>
+      `
+      )
+      .join("");
+    msEl.innerHTML = `
+      <div class="milestone-wrap">
+        <div class="milestone-top mono">
+          <span>TARGET BERIKUTNYA: <strong class="text-pos">${ms.next_target_multiple}x (${fmtUsd(ms.next_target_equity)})</strong></span>
+          <span class="text-muted">SISA: ${fmtUsd(ms.amount_to_next)} · PROGRES ${ms.progress_to_next_pct}%</span>
+        </div>
+        <div class="ms-bar-track"><div class="ms-bar-fill" style="width:${Number(ms.progress_to_next_pct || 0).toFixed(1)}%"></div></div>
+        <div class="milestone-track-row">${nodesHtml}</div>
+        <div class="milestone-top mono" style="padding-top:4px;">
+          <span class="text-muted">DRAWDOWN SAFETY BUFFER: <strong class="${ms.drawdown_budget_used_pct > 65 ? "text-neg" : "text-pos"}">-${ms.drawdown_pct}% / -${ms.max_drawdown_limit_pct}%</strong></span>
+          <span class="text-muted">TERPAKAI ${ms.drawdown_budget_used_pct}%</span>
+        </div>
+        <div class="ms-bar-track"><div class="ms-bar-fill is-dd" style="width:${Number(ms.drawdown_budget_used_pct || 0).toFixed(1)}%"></div></div>
+      </div>
+    `;
+  }
+
+  // 5. Watchlist Correlation Matrix
+  if (qt.correlation_matrix) {
+    renderLiveCorrelationMatrix(qt.correlation_matrix);
+  }
+}
+
+function renderLiveCorrelationMatrix(corr) {
+  const wrap = $("liveCorrWrap");
+  const badge = $("liveCorrWarnBadge");
+  if (!wrap) return;
+  if (!corr || !corr.available || !corr.symbols?.length) {
+    wrap.innerHTML = `<div class="empty-box">Minimal 2 koin watchlist dengan data historis diperlukan untuk menghitung matriks korelasi.</div>`;
+    if (badge) {
+      badge.textContent = "DATA < 2 PAIR";
+      badge.className = "stamp stamp-muted";
+    }
+    return;
+  }
+  const syms = corr.symbols;
+  const mat = corr.matrix || [];
+  const highPairs = corr.high_corr_pairs || [];
+  if (badge) {
+    if (highPairs.length) {
+      badge.textContent = `${highPairs.length} PAIR KORELASI TINGGI (>= ${corr.warn_threshold})`;
+      badge.className = "stamp stamp-warn";
+    } else {
+      badge.textContent = `DIVERSIFIKASI SEHAT (< ${corr.warn_threshold})`;
+      badge.className = "stamp stamp-pos";
+    }
+  }
+  const head = `<tr><th>PAIR</th>${syms.map((s) => `<th class="num">${escapeHtml(s.replace("/USDT", ""))}</th>`).join("")}</tr>`;
+  const rows = syms
+    .map((s, i) => {
+      const cells = (mat[i] || [])
+        .map((val, j) => {
+          const v = Number(val || 0);
+          let style = "";
+          if (i !== j) {
+            if (v >= Number(corr.warn_threshold || 0.85)) {
+              style = "background:var(--corr-neg-bg);color:var(--corr-neg-ink);font-weight:700;";
+            } else if (v >= 0.6) {
+              style = "background:var(--corr-mid-bg);color:var(--corr-mid-ink);";
+            } else if (v <= 0.25) {
+              style = "background:var(--corr-high-bg);color:var(--corr-high-ink);";
+            }
+          }
+          return `<td class="mono num" style="${style}">${v.toFixed(2)}</td>`;
+        })
+        .join("");
+      return `<tr><td><strong class="mono">${escapeHtml(s)}</strong></td>${cells}</tr>`;
+    })
+    .join("");
+  const warnFoot = highPairs.length
+    ? `<div class="funnel-rejections mono" style="padding:10px 14px;"><span class="text-muted">PERINGATAN CORRELATION GUARD:</span>${highPairs
+        .map((p) => `<span class="stamp stamp-warn">${escapeHtml(p.pair_a)} ↔ ${escapeHtml(p.pair_b)} (${p.correlation.toFixed(2)})</span>`)
+        .join("")}</div>`
+    : "";
+  wrap.innerHTML = `<table class="data-table"><thead>${head}</thead><tbody>${rows}</tbody></table>${warnFoot}`;
 }
 
 function renderBreakdownTable(tbodyEl, rows) {
@@ -811,9 +1182,12 @@ function renderSummary(s) {
           proxPct = Math.max(0, Math.min(100, raw));
         }
         const proxColor = proxPct >= 60 ? "var(--pos)" : proxPct <= 30 ? "var(--neg)" : "var(--accent)";
+        const stratBadge = p.strategy_id
+          ? `<span class="stamp stamp-tech" style="margin-left:4px;">${escapeHtml(p.strategy_id)}</span>`
+          : "";
         return `
           <tr data-pos-sym="${escapeHtml(p.symbol)}" data-side="${pSide}" data-entry="${Number(p.entry_price)}" data-qty="${Number(p.qty)}" data-sl="${slPx}" data-tp="${tpPx}" data-lev="${pLev}" data-broker="${escapeHtml(p.broker_mode || "")}">
-            <td><strong class="mono">${escapeHtml(p.symbol)}</strong> ${sideBadge}</td>
+            <td><strong class="mono">${escapeHtml(p.symbol)}</strong> ${sideBadge}${stratBadge}</td>
             <td>${brokerBadge}</td>
             <td class="mono num">${Number(p.qty).toFixed(6)}</td>
             <td class="mono num">${fmtPrice(p.entry_price)}</td>
@@ -830,6 +1204,9 @@ function renderSummary(s) {
         `;
       })
       .join("");
+  }
+  if (s.quant_telemetry) {
+    renderQuantTelemetry(s.quant_telemetry);
   }
 }
 
@@ -866,10 +1243,13 @@ function renderTrades(trades) {
           ? "TESTNET"
           : "PAPER";
       const brokerCls = broker === "LIVE" ? "stamp-neg" : broker === "TESTNET" ? "stamp-pos" : "stamp-muted";
+      const stratTag = t.strategy_id
+        ? `<span class="stamp stamp-tech" style="margin-left:4px;">${escapeHtml(t.strategy_id)}</span>`
+        : "";
       return `
         <tr>
           <td class="mono small">${fmtShortTime(t.closed_at)}</td>
-          <td><strong class="mono">${escapeHtml(t.symbol)}</strong> ${sideStamp}</td>
+          <td><strong class="mono">${escapeHtml(t.symbol)}</strong> ${sideStamp}${stratTag}</td>
           <td><span class="stamp ${brokerCls}">${broker}</span></td>
           <td class="mono">${fmtPrice(t.entry_price)} → ${fmtPrice(t.exit_price)}</td>
           <td class="mono num text-muted">${fmtUsd(t.fee)}</td>
@@ -1034,6 +1414,7 @@ function renderAnalytics(data) {
   }
 
   renderBreakdownTable($("anaRegimeBody"), ta.by_regime || []);
+  if ($("anaStrategyBody")) renderBreakdownTable($("anaStrategyBody"), ta.by_strategy || []);
   renderBreakdownTable($("anaReasonBody"), ta.by_reason || []);
   renderBreakdownTable($("anaSymbolBody"), ta.by_symbol || []);
   renderMonteCarloGrid($("liveMonteCarloGrid"), ta.live_monte_carlo);
@@ -1105,6 +1486,9 @@ function renderDriftOverview(drift) {
       `
       )
       .join("");
+  }
+  if (s.quant_telemetry) {
+    renderQuantTelemetry(s.quant_telemetry);
   }
 }
 
@@ -1353,6 +1737,17 @@ function populateSettingsForm(cfg) {
   if ($("setCorrGuard")) $("setCorrGuard").checked = Boolean(cfg.enable_correlation_guard ?? true);
   if ($("setMaxCorr")) $("setMaxCorr").value = cfg.max_pair_correlation ?? 0.85;
   if ($("setMaxHeat")) $("setMaxHeat").value = ((cfg.max_portfolio_heat_pct ?? 0.06) * 100).toFixed(1);
+  if ($("setBayesianFusion")) $("setBayesianFusion").checked = Boolean(cfg.enable_bayesian_fusion ?? true);
+  if ($("setStrategyCrew")) $("setStrategyCrew").checked = Boolean(cfg.enable_strategy_crew ?? true);
+  if ($("setEnableEvGate")) $("setEnableEvGate").checked = Boolean(cfg.enable_ev_gate ?? true);
+  if ($("setMinEvEdgePct")) $("setMinEvEdgePct").value = ((cfg.min_ev_edge_pct ?? 0.0005) * 100).toFixed(2);
+  if ($("setEnableKelly")) $("setEnableKelly").checked = Boolean(cfg.enable_kelly_sizing ?? false);
+  if ($("setKellyFraction")) $("setKellyFraction").value = cfg.kelly_fraction ?? 0.25;
+  if ($("setEnableVetting")) $("setEnableVetting").checked = Boolean(cfg.enable_microstructure_vetting ?? true);
+  if ($("setVettingMinDepth")) $("setVettingMinDepth").value = cfg.vetting_min_depth_usd ?? 25000;
+  if ($("setVettingMaxFunding")) $("setVettingMaxFunding").value = ((cfg.vetting_max_abs_funding ?? 0.0015) * 100).toFixed(2);
+  if ($("setWhipsawLimit")) $("setWhipsawLimit").value = cfg.whipsaw_sl_limit ?? 2;
+  if ($("setWhipsawCooldown")) $("setWhipsawCooldown").value = cfg.whipsaw_cooldown_minutes ?? 90;
   syncSettingsToggleDependencies();
   markSettingsDirty(false);
 }
@@ -1575,6 +1970,7 @@ async function loadMarketChart() {
       mlEl.textContent = "AWAITING SCAN";
       mlEl.className = "t-val mono text-muted";
     }
+    renderMiniOrderBook(data.orderbook, scan);
   } catch (err) {
     toast(`Gagal memuat chart ${sym}: ${err.message}`, "err");
   }
@@ -1625,6 +2021,15 @@ async function loadAnalytics() {
   }
 }
 
+async function loadQuantTelemetry(refreshCorrelation = false) {
+  try {
+    const qt = await apiFetch(`/api/quant/telemetry?refresh_correlation=${refreshCorrelation}`);
+    renderQuantTelemetry(qt);
+  } catch (err) {
+    toast(`Gagal memuat telemetri quant: ${err.message}`, "err");
+  }
+}
+
 async function loadModelsAndDrift() {
   try {
     const [modelsRes, driftRes] = await Promise.all([apiFetch("/api/models"), apiFetch("/api/ml/drift")]);
@@ -1669,6 +2074,7 @@ async function switchTab(tab) {
       state.sentinel._collectWaypoints();
     }
   }, 60);
+  if (tab === "portfolio") await loadQuantTelemetry(false);
   if (tab === "intelligence") await Promise.all([loadNews(), loadAllLiveData(false)]);
   if (tab === "analytics") await loadAnalytics();
   if (tab === "models") await loadModelsAndDrift();
@@ -2603,6 +3009,7 @@ function bindEvents() {
   });
 
   $("btnRefreshOps")?.addEventListener("click", loadOpsHealth);
+  $("btnRefreshCorr")?.addEventListener("click", () => loadQuantTelemetry(true));
 
   $("btnRefreshAiStatus")?.addEventListener("click", async () => {
     try {
@@ -2806,6 +3213,17 @@ function bindEvents() {
       enable_correlation_guard: Boolean($("setCorrGuard")?.checked ?? true),
       max_pair_correlation: Number($("setMaxCorr")?.value || 0.85),
       max_portfolio_heat_pct: Number($("setMaxHeat")?.value || 6.0) / 100.0,
+      enable_bayesian_fusion: Boolean($("setBayesianFusion")?.checked ?? true),
+      enable_strategy_crew: Boolean($("setStrategyCrew")?.checked ?? true),
+      enable_ev_gate: Boolean($("setEnableEvGate")?.checked ?? true),
+      min_ev_edge_pct: Number($("setMinEvEdgePct")?.value ?? 0.05) / 100.0,
+      enable_kelly_sizing: Boolean($("setEnableKelly")?.checked ?? false),
+      kelly_fraction: Number($("setKellyFraction")?.value || 0.25),
+      enable_microstructure_vetting: Boolean($("setEnableVetting")?.checked ?? true),
+      vetting_min_depth_usd: Number($("setVettingMinDepth")?.value || 25000),
+      vetting_max_abs_funding: Number($("setVettingMaxFunding")?.value || 0.15) / 100.0,
+      whipsaw_sl_limit: Number($("setWhipsawLimit")?.value || 2),
+      whipsaw_cooldown_minutes: Number($("setWhipsawCooldown")?.value || 90),
     };
     const rawGem = $("setApiKey").value.trim();
     if (rawGem) payload.gemini_api_key = rawGem;
@@ -2903,7 +3321,14 @@ async function startAuthenticatedApp() {
     }
   }, 60);
   connectWebSocket();
-  await Promise.all([loadAllLiveData(false), loadMarketChart(), loadNews(), loadSettings(), loadOpsHealth()]);
+  await Promise.all([
+    loadAllLiveData(false),
+    loadMarketChart(),
+    loadQuantTelemetry(false),
+    loadNews(),
+    loadSettings(),
+    loadOpsHealth(),
+  ]);
   hydrateWatchlistQuotes(state.summary?.watchlist || ["BTC/USDT", "ETH/USDT", "SOL/USDT"]);
 
   if (!appHydrated) {

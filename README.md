@@ -1,4 +1,4 @@
-# Octaviq v7.1 — Autonomous Crypto Quant Terminal
+# Octaviq v7.3 — Autonomous Crypto Quant Terminal
 
 **Octaviq** (*Obsidian Graphite & Titanium Signal*) adalah platform trading kripto kuantitatif *hybrid* (Paper Trading, Exchange Testnet, hingga Exchange Live bersyarat) yang memadukan **Ensemble ML**, **Gemini 4 Trade & Sentiment Validator**, **Quant Research Lab**, **Dynamic Coin Scanner**, **2-Way Telegram Remote Control**, dan automaton kinematik real-time **Octaviq Sentinel MK-VIII**.
 
@@ -9,6 +9,12 @@
 - **Ensemble ML & Purged Walk-Forward CV** (`LightGBM + XGBoost` + *Out-of-Fold Platt Calibration*): 46 fitur teknikal kausal, multi-timeframe `4H`/`1D`, serta konteks lintas aset BTC tanpa *lookahead bias*.
 - **Regime Switching & Model Drift Monitor:** Menyesuaikan *threshold* dan *position sizing* pada rezim `TRENDING_UP`, `TRENDING_DOWN`, `SIDEWAYS`, maupun `HIGH_VOLATILITY`, lengkap dengan pengarsipan *outcome* prediksi pasca auto-retrain.
 - **Derivatives & Sentimen Kausal:** *Funding Rate* (Binance Perp dengan fallback OKX), *Open Interest*, dan *Fear & Greed Index* melalui penyelarasan `merge_asof` berbasis `timestamp`.
+- **Quant Intelligence v7.3:**
+  - *Bayesian Log-Odds Signal Fusion* yang menggabungkan probabilitas prior ML terkalibrasi dengan bukti *Order Book Imbalance (OBI)*, *Funding Rate*, *Open Interest*, dan *Fear & Greed*.
+  - *Expected Value (`EV_net`) Entry Gate* & *Fractional Kelly Sizing* opsional (Quarter/Half-Kelly) sebelum eksekusi.
+  - *Pre-Trade Microstructure Vetting* (cek spread real-time, kedalaman order book USD, OBI wall guard, funding crowding, dan *anti-whipsaw cooldown* per koin).
+  - *Multi-Strategy Crew* (`Trend Rider`, `Dip Hunter`, `Breakout Momentum`, `Deriv Contrarian`) dengan atribusi PnL per strategi dan *auto-throttle / auto-pause* saat streak kekalahan.
+  - *Live Telemetry Dashboard*: *Decision Funnel Real-Time*, *Pipeline & Crew Status Strip*, *Mini Order Book Depth*, *Peta Korelasi Watchlist*, *Target Milestone Ekuitas*, dan grafik *Forward Monte Carlo Ruin Cone*.
 - **Gemini 4 Interactions API (`google-genai`):** Validasi sinyal *LONG* dan *SHORT* dengan *Google Search Grounding*, *Structured Output*, perlindungan anti-*prompt injection* untuk RSS, dan *Heuristic Fallback* deterministik saat mode offline.
 - **Quant Research Lab:**
   - *Single-Asset & Multi-Asset Portfolio Backtester* (mendukung *Spot* dan *Perpetual Futures Isolated Leverage* hingga 5×, pemeriksaan likuidasi sebelum SL/TP, dan simulasi *funding* 8-jam akurat).

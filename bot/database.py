@@ -216,8 +216,10 @@ class Database:
             self._ensure_column(conn, "positions", "leverage", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "positions", "margin_used", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "positions", "liquidation_price", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "positions", "strategy_id", "TEXT NOT NULL DEFAULT 'TREND_RIDER'")
             self._ensure_column(conn, "trades", "broker_mode", "TEXT DEFAULT 'PAPER_LOCAL'")
             self._ensure_column(conn, "trades", "exchange_order_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "trades", "strategy_id", "TEXT NOT NULL DEFAULT 'TREND_RIDER'")
             self._ensure_column(conn, "prediction_outcomes", "archived", "INTEGER NOT NULL DEFAULT 0")
 
             row = conn.execute("SELECT id FROM account_state WHERE id = 1").fetchone()
@@ -445,12 +447,14 @@ class Database:
         leverage: int = 1,
         margin_used: float = 0.0,
         liquidation_price: float = 0.0,
+        strategy_id: str = "TREND_RIDER",
     ) -> None:
         opened = opened_at or utc_now_iso()
         init_q = float(initial_qty if initial_qty is not None and initial_qty > 0 else qty)
         clean_side = "SHORT" if str(side).upper() == "SHORT" else "LONG"
         lev = max(1, int(leverage or 1))
         m_used = float(margin_used if margin_used and margin_used > 0 else (qty * entry_price) / lev)
+        clean_strat = str(strategy_id or "TREND_RIDER").strip().upper() or "TREND_RIDER"
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -459,8 +463,8 @@ class Database:
                     highest_price, atr_at_entry, opened_at, ai_log_id, notes,
                     broker_mode, exchange_order_id, tp1_price, tp1_hit, initial_qty,
                     sl_order_id, tp_order_id, client_order_id,
-                    side, leverage, margin_used, liquidation_price
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    side, leverage, margin_used, liquidation_price, strategy_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     qty = excluded.qty,
                     entry_price = excluded.entry_price,
@@ -481,7 +485,8 @@ class Database:
                     side = excluded.side,
                     leverage = excluded.leverage,
                     margin_used = excluded.margin_used,
-                    liquidation_price = excluded.liquidation_price
+                    liquidation_price = excluded.liquidation_price,
+                    strategy_id = excluded.strategy_id
                 """,
                 (
                     symbol,
@@ -506,6 +511,7 @@ class Database:
                     lev,
                     m_used,
                     float(liquidation_price or 0.0),
+                    clean_strat,
                 ),
             )
 
@@ -532,16 +538,18 @@ class Database:
         ai_log_id: int | None = None,
         broker_mode: str = "PAPER_LOCAL",
         exchange_order_id: str = "",
+        strategy_id: str = "TREND_RIDER",
     ) -> int:
         closed = closed_at or utc_now_iso()
+        clean_strat = str(strategy_id or "TREND_RIDER").strip().upper() or "TREND_RIDER"
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO trades (
                     symbol, side, qty, entry_price, exit_price, fee, slippage_cost,
                     realized_pnl, realized_pnl_pct, reason, opened_at, closed_at,
-                    ai_log_id, broker_mode, exchange_order_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_log_id, broker_mode, exchange_order_id, strategy_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     symbol,
@@ -559,6 +567,7 @@ class Database:
                     ai_log_id,
                     broker_mode,
                     exchange_order_id,
+                    clean_strat,
                 ),
             )
             return int(cur.lastrowid)

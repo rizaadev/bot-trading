@@ -220,6 +220,97 @@ class MarketDataService:
             return float(cached[-1]["close"])
         raise RuntimeError(f"Tidak bisa mengambil harga live untuk {symbol}.")
 
+    def fetch_order_book(self, symbol: str, depth: int = 10) -> dict[str, Any]:
+        """Fetch top-N order book depth, spread, and Order Book Imbalance (OBI)."""
+        sym = symbol.upper().strip()
+        n_levels = max(3, min(25, int(depth or 10)))
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+        def _pack_book(
+            raw_bids: list[list[float]], raw_asks: list[list[float]], source: str
+        ) -> dict[str, Any]:
+            bids_out = []
+            asks_out = []
+            bid_usd = 0.0
+            ask_usd = 0.0
+            for lvl in raw_bids[:n_levels]:
+                if len(lvl) < 2:
+                    continue
+                px, qty = float(lvl[0]), float(lvl[1])
+                if px > 0 and qty > 0:
+                    usd = px * qty
+                    bid_usd += usd
+                    bids_out.append({"price": round(px, 6), "qty": round(qty, 6), "usd": round(usd, 2)})
+            for lvl in raw_asks[:n_levels]:
+                if len(lvl) < 2:
+                    continue
+                px, qty = float(lvl[0]), float(lvl[1])
+                if px > 0 and qty > 0:
+                    usd = px * qty
+                    ask_usd += usd
+                    asks_out.append({"price": round(px, 6), "qty": round(qty, 6), "usd": round(usd, 2)})
+
+            best_bid = bids_out[0]["price"] if bids_out else 0.0
+            best_ask = asks_out[0]["price"] if asks_out else 0.0
+            mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else max(best_bid, best_ask)
+            spread_pct = ((best_ask - best_bid) / mid) if (mid > 0 and best_ask >= best_bid) else 0.0
+            tot_usd = bid_usd + ask_usd
+            obi = ((bid_usd - ask_usd) / tot_usd) if tot_usd > 0 else 0.0
+
+            return {
+                "symbol": sym,
+                "source": source,
+                "bids": bids_out,
+                "asks": asks_out,
+                "best_bid": round(best_bid, 6),
+                "best_ask": round(best_ask, 6),
+                "mid_price": round(mid, 6),
+                "spread_pct": round(spread_pct, 6),
+                "bid_depth_usd": round(bid_usd, 2),
+                "ask_depth_usd": round(ask_usd, 2),
+                "obi": round(obi, 4),
+                "timestamp": now_iso,
+            }
+
+        if not self.offline_mode:
+            for ex_id in self._exchange_order():
+                try:
+                    client = self._get_client(ex_id)
+                    ob = client.fetch_order_book(sym, limit=n_levels)
+                    bids = ob.get("bids") or []
+                    asks = ob.get("asks") or []
+                    if bids and asks:
+                        return _pack_book(bids, asks, source=f"{ex_id.upper()}_LIVE")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Order book fetch failed on %s for %s: %s", ex_id, sym, exc)
+
+        # Deterministic synthetic order book anchored to latest cached/live price (offline or fallback)
+        try:
+            ref_price = self.fetch_ticker_price(sym)
+        except Exception:  # noqa: BLE001
+            ref_price = 65000.0 if "BTC" in sym else (3200.0 if "ETH" in sym else 160.0)
+        cached = self.db.get_ohlcv(self.exchange_id, sym, "1h", limit=5)
+        bias = 0.0
+        if len(cached) >= 2:
+            prev_c = float(cached[-2]["close"])
+            last_c = float(cached[-1]["close"])
+            if prev_c > 0:
+                bias = max(-0.22, min(0.22, (last_c - prev_c) / prev_c * 8.0))
+
+        base_step = max(ref_price * 0.00018, 1e-6)
+        base_notional = 45_000.0 if "BTC" in sym else (28_000.0 if "ETH" in sym else 16_000.0)
+        syn_bids: list[list[float]] = []
+        syn_asks: list[list[float]] = []
+        for idx in range(n_levels):
+            lvl_mult = 1.0 + idx * 0.35
+            b_px = max(ref_price - base_step * (idx + 0.5), 1e-6)
+            a_px = ref_price + base_step * (idx + 0.5)
+            b_usd = base_notional * lvl_mult * (1.0 + bias)
+            a_usd = base_notional * lvl_mult * (1.0 - bias)
+            syn_bids.append([b_px, b_usd / b_px])
+            syn_asks.append([a_px, a_usd / a_px])
+        return _pack_book(syn_bids, syn_asks, source="SYNTHETIC_FALLBACK")
+
     @staticmethod
     def _rows_to_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
         df = pd.DataFrame(rows)

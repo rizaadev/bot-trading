@@ -148,6 +148,19 @@ class BotConfig(BaseSettings):
     max_pair_correlation: float = Field(default=0.85, ge=0.40, le=0.98)
     max_portfolio_heat_pct: float = Field(default=0.06, ge=0.01, le=0.30)
 
+    # Quant Intelligence v7.3 (Bayesian Fusion, EV_net Gate, Kelly Sizing, Vetting, Strategy Crew)
+    enable_bayesian_fusion: bool = Field(default=True)
+    enable_ev_gate: bool = Field(default=True)
+    min_ev_edge_pct: float = Field(default=0.0005, ge=-0.01, le=0.05)
+    enable_kelly_sizing: bool = Field(default=False)
+    kelly_fraction: float = Field(default=0.25, ge=0.05, le=1.0)
+    enable_microstructure_vetting: bool = Field(default=True)
+    vetting_min_depth_usd: float = Field(default=25_000.0, ge=1_000.0, le=50_000_000.0)
+    vetting_max_abs_funding: float = Field(default=0.0015, ge=0.0002, le=0.02)
+    whipsaw_sl_limit: int = Field(default=2, ge=1, le=10)
+    whipsaw_cooldown_minutes: int = Field(default=90, ge=5, le=1440)
+    enable_strategy_crew: bool = Field(default=True)
+
     # Notifications & 2-Way Remote Control (Telegram & Discord)
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
@@ -432,6 +445,17 @@ class BotConfig(BaseSettings):
             "enable_correlation_guard": self.enable_correlation_guard,
             "max_pair_correlation": self.max_pair_correlation,
             "max_portfolio_heat_pct": self.max_portfolio_heat_pct,
+            "enable_bayesian_fusion": self.enable_bayesian_fusion,
+            "enable_ev_gate": self.enable_ev_gate,
+            "min_ev_edge_pct": self.min_ev_edge_pct,
+            "enable_kelly_sizing": self.enable_kelly_sizing,
+            "kelly_fraction": self.kelly_fraction,
+            "enable_microstructure_vetting": self.enable_microstructure_vetting,
+            "vetting_min_depth_usd": self.vetting_min_depth_usd,
+            "vetting_max_abs_funding": self.vetting_max_abs_funding,
+            "whipsaw_sl_limit": self.whipsaw_sl_limit,
+            "whipsaw_cooldown_minutes": self.whipsaw_cooldown_minutes,
+            "enable_strategy_crew": self.enable_strategy_crew,
             "telegram_configured": self.has_telegram,
             "telegram_chat_id": self.effective_telegram_chat_id(),
             "enable_telegram_commands": self.enable_telegram_commands,

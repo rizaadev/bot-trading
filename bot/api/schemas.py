@@ -163,6 +163,18 @@ class SettingsUpdateRequest(BaseModel):
     max_pair_correlation: float | None = Field(default=None, ge=0.40, le=0.98)
     max_portfolio_heat_pct: float | None = Field(default=None, ge=0.01, le=0.30)
 
+    enable_bayesian_fusion: bool | None = None
+    enable_ev_gate: bool | None = None
+    min_ev_edge_pct: float | None = Field(default=None, ge=-0.01, le=0.05)
+    enable_kelly_sizing: bool | None = None
+    kelly_fraction: float | None = Field(default=None, ge=0.05, le=1.0)
+    enable_microstructure_vetting: bool | None = None
+    vetting_min_depth_usd: float | None = Field(default=None, ge=1_000.0, le=50_000_000.0)
+    vetting_max_abs_funding: float | None = Field(default=None, ge=0.0002, le=0.02)
+    whipsaw_sl_limit: int | None = Field(default=None, ge=1, le=10)
+    whipsaw_cooldown_minutes: int | None = Field(default=None, ge=5, le=1440)
+    enable_strategy_crew: bool | None = None
+
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
     enable_telegram_commands: bool | None = None

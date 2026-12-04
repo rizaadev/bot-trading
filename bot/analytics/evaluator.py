@@ -201,6 +201,7 @@ def compute_trade_analytics(db: Database) -> dict[str, Any]:
 
     by_reason = _group_trades(trades, lambda t: t.get("reason", "UNKNOWN"))
     by_symbol = _group_trades(trades, lambda t: t.get("symbol", "UNKNOWN"))
+    by_strategy = _group_trades(trades, lambda t: t.get("strategy_id") or "TREND_RIDER")
     by_regime = _group_trades(
         trades,
         lambda t: (
@@ -217,6 +218,7 @@ def compute_trade_analytics(db: Database) -> dict[str, Any]:
     return {
         "total_trades": len(trades),
         "by_regime": by_regime,
+        "by_strategy": by_strategy,
         "by_reason": by_reason,
         "by_symbol": by_symbol,
         "live_monte_carlo": live_mc,
@@ -229,6 +231,7 @@ def export_trades_csv(trades: list[dict[str, Any]]) -> str:
         "id",
         "symbol",
         "side",
+        "strategy_id",
         "broker_mode",
         "exchange_order_id",
         "qty",
@@ -329,6 +332,21 @@ def export_weekly_journal_markdown(
             f"| {row['label']} | {row['trades']} | {row['win_rate_pct']:.1f}% | ${row['total_pnl']:+,.2f} | {row['avg_pnl_pct']:+.2f}% |"
         )
     if not trade_analytics.get("by_regime"):
+        lines.append("| _Belum ada trade_ | 0 | 0.0% | $0.00 | 0.00% |")
+
+    lines.extend(
+        [
+            "",
+            "## 3B. Atribusi PnL per Strategy Crew",
+            "| Strategy Crew | Trades | Win Rate | Total PnL ($) | Avg PnL (%) |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    )
+    for row in trade_analytics.get("by_strategy", []):
+        lines.append(
+            f"| {row['label']} | {row['trades']} | {row['win_rate_pct']:.1f}% | ${row['total_pnl']:+,.2f} | {row['avg_pnl_pct']:+.2f}% |"
+        )
+    if not trade_analytics.get("by_strategy"):
         lines.append("| _Belum ada trade_ | 0 | 0.0% | $0.00 | 0.00% |")
 
     lines.extend(

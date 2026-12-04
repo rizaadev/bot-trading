@@ -27,6 +27,18 @@ from bot.ml.model import SignalModelManager
 from bot.notifications.notifier import NotificationService
 from bot.notifications.telegram_bot import TelegramCommandBot
 from bot.ops.production import backup_sqlite_database, list_backups
+from bot.quant import (
+    DecisionFunnelTracker,
+    PipelineStatusTracker,
+    VettingThresholds,
+    bayesian_fuse_probability,
+    build_crew_overview,
+    compute_equity_milestones,
+    compute_watchlist_correlation_matrix,
+    evaluate_ev_and_kelly,
+    evaluate_pre_trade_vetting,
+    select_crew_strategy,
+)
 from bot.risk.risk_manager import RiskManager, RiskParams
 
 logger = logging.getLogger(__name__)
@@ -149,6 +161,11 @@ class PaperTradingEngine:
         self.last_heartbeat_at: float = time.time()
         self.latest_scans: dict[str, dict[str, Any]] = {}
         self.latest_derivatives: dict[str, dict[str, Any]] = {}
+        self.latest_orderbooks: dict[str, dict[str, Any]] = {}
+        self.latest_correlations: dict[str, Any] = {}
+        self._last_ohlcv_cache: dict[str, Any] = {}
+        self.funnel_tracker = DecisionFunnelTracker()
+        self.pipeline_tracker = PipelineStatusTracker()
         self.last_prices: dict[str, float] = {}
         self.last_price_timestamps: dict[str, float] = {}
         self.stale_data_symbols: list[str] = []
@@ -285,6 +302,10 @@ class PaperTradingEngine:
             enable_correlation_guard=self.config.enable_correlation_guard,
             max_pair_correlation=self.config.max_pair_correlation,
             max_portfolio_heat_pct=self.config.max_portfolio_heat_pct,
+            enable_ev_gate=self.config.enable_ev_gate,
+            min_ev_edge_pct=self.config.min_ev_edge_pct,
+            enable_kelly_sizing=self.config.enable_kelly_sizing,
+            kelly_fraction=self.config.kelly_fraction,
         )
 
     async def start(self) -> dict[str, Any]:
@@ -862,6 +883,7 @@ class PaperTradingEngine:
         self.last_error = None
         timeframe = self.config.timeframe
         events: list[dict[str, Any]] = []
+        self.funnel_tracker.begin_cycle()
 
         if (
             self.config.enable_auto_scanner
@@ -883,14 +905,29 @@ class PaperTradingEngine:
             try:
                 df = self._fetch_enriched_ohlcv(sym, timeframe, self.config.history_bars)
                 ohlcv_by_symbol[sym] = df
+                self._last_ohlcv_cache[sym] = df
                 live_price = self.market_data.fetch_ticker_price(sym)
                 self.last_prices[sym] = live_price
                 self.last_price_timestamps[sym] = time.time()
                 self.latest_derivatives[sym] = self.derivatives_service.fetch_live_snapshot(sym, timeframe)
+                try:
+                    self.latest_orderbooks[sym] = self.market_data.fetch_order_book(sym, depth=10)
+                except Exception as ob_exc:  # noqa: BLE001
+                    logger.debug("Order book fetch skipped for %s: %s", sym, ob_exc)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed refreshing market data for %s: %s", sym, exc)
                 if sym in ohlcv_by_symbol:
                     self.last_prices[sym] = float(ohlcv_by_symbol[sym]["close"].iloc[-1])
+
+        self.latest_correlations = compute_watchlist_correlation_matrix(
+            ohlcv_by_symbol, warn_threshold=self.config.max_pair_correlation
+        )
+        self.pipeline_tracker.update(
+            "SCANNER",
+            "OK",
+            symbols[0].upper() if symbols else "--",
+            f"{len(symbols)} pair dipindai ({timeframe})",
+        )
 
         self.last_heartbeat_at = time.time()
         self.stale_data_symbols = []
@@ -1016,13 +1053,18 @@ class PaperTradingEngine:
                         leverage=pos_lev,
                         margin_used=pos_margin,
                         liquidation_price=pos_liq,
+                        strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
                     )
 
-        # Step 2: Drift Evaluation, Auto-Retraining, Ensemble + Regime Inference, Gemini & Execution
+        # Step 2: Drift Evaluation, Auto-Retraining, Ensemble + Bayesian Fusion, Vetting, EV/Kelly, Gemini & Execution
+        all_trades_for_crew = self.db.get_trades(limit=200)
         for sym in [s.upper() for s in symbols]:
+            self.funnel_tracker.record_stage("scanned")
             df = ohlcv_by_symbol.get(sym)
             if df is None or len(df) < 180:
+                self.funnel_tracker.record_rejection("INSUFFICIENT_DATA")
                 continue
+            self.funnel_tracker.record_stage("data_fresh")
 
             # Evaluate historical prediction outcomes & check drift/retrain schedule
             self.drift_monitor.evaluate_pending_predictions(sym, timeframe, df)
@@ -1068,12 +1110,99 @@ class PaperTradingEngine:
 
             live_price = self.last_prices.get(sym, ml_snap.price)
             deriv_snap = self.latest_derivatives.get(sym)
+            ob_snap = self.latest_orderbooks.get(sym)
+            bayes_res = bayesian_fuse_probability(
+                prior_prob=ml_snap.prob_up,
+                derivatives=deriv_snap,
+                orderbook=ob_snap,
+                enabled=self.config.enable_bayesian_fusion,
+            )
+            eff_prob_up = bayes_res.posterior_prob
+            eff_buy_thr = float(getattr(ml_snap, "effective_buy_threshold", self.config.buy_prob_threshold))
+            eff_sell_thr = float(getattr(ml_snap, "effective_sell_threshold", self.config.sell_prob_threshold))
+            if self.config.enable_bayesian_fusion:
+                eff_signal = (
+                    "BUY"
+                    if eff_prob_up >= eff_buy_thr
+                    else ("SELL" if eff_prob_up <= eff_sell_thr else "HOLD")
+                )
+            else:
+                eff_signal = ml_snap.signal
+
+            crew_sel = select_crew_strategy(
+                regime=ml_snap.regime,
+                signal=eff_signal,
+                derivatives=deriv_snap,
+                all_trades=all_trades_for_crew,
+                enabled=self.config.enable_strategy_crew,
+            )
+            preview_side = "SHORT" if (eff_signal == "SELL" and self.config.market_type == "futures") else "LONG"
+            preview_win_p = (1.0 - eff_prob_up) if preview_side == "SHORT" else eff_prob_up
+            safe_atr = max(float(ml_snap.atr or 0.0), live_price * 0.004)
+            stop_dist = max(safe_atr * self.risk_manager.params.atr_sl_mult, live_price * 0.008)
+            tp_dist = max(safe_atr * self.risk_manager.params.atr_tp_mult, stop_dist * 1.4)
+            preview_sl = (live_price + stop_dist) if preview_side == "SHORT" else max(live_price - stop_dist, live_price * 0.5)
+            preview_tp = max(live_price - tp_dist, live_price * 0.05) if preview_side == "SHORT" else (live_price + tp_dist)
+            ev_preview = evaluate_ev_and_kelly(
+                win_prob=preview_win_p,
+                entry_price=live_price,
+                stop_loss=preview_sl,
+                take_profit=preview_tp,
+                side=preview_side,
+                fee_rate=self.risk_manager.params.fee_rate,
+                slippage_rate=self.risk_manager.params.slippage_rate,
+                min_ev_edge_pct=self.config.min_ev_edge_pct,
+                enable_ev_gate=self.config.enable_ev_gate,
+                enable_kelly_sizing=self.config.enable_kelly_sizing,
+                kelly_fraction=self.config.kelly_fraction,
+                base_risk_per_trade_pct=self.config.risk_per_trade_pct,
+                funding_rate=float((deriv_snap or {}).get("funding_rate") or 0.0),
+                horizon_bars=self.config.horizon_bars,
+                is_futures=(self.config.market_type == "futures"),
+            )
+            vet_preview = evaluate_pre_trade_vetting(
+                symbol=sym,
+                side=preview_side,
+                orderbook=ob_snap,
+                derivatives=deriv_snap,
+                recent_symbol_trades=self.db.get_trades(limit=6, symbol=sym),
+                thresholds=VettingThresholds(
+                    enabled=self.config.enable_microstructure_vetting,
+                    max_spread_pct=self.config.max_spread_pct,
+                    min_orderbook_depth_usd=self.config.vetting_min_depth_usd,
+                    max_abs_funding_rate=self.config.vetting_max_abs_funding,
+                    whipsaw_sl_limit=self.config.whipsaw_sl_limit,
+                    whipsaw_cooldown_minutes=self.config.whipsaw_cooldown_minutes,
+                ),
+            )
+            self.pipeline_tracker.update(
+                "ML_BAYES",
+                "OK",
+                sym,
+                f"Prior {bayes_res.prior_prob:.1%} → Post {bayes_res.posterior_prob:.1%} ({eff_signal})",
+            )
+            self.pipeline_tracker.update(
+                "VETTING",
+                "OK" if vet_preview.passed else "WARN",
+                sym,
+                vet_preview.summary,
+            )
+            self.pipeline_tracker.update(
+                "EV_KELLY",
+                "OK" if ev_preview.approved else "WARN",
+                sym,
+                f"EV {ev_preview.expected_value_pct * 100:+.2f}% · Kelly {ev_preview.kelly_size_multiplier:.2f}x",
+            )
+
             ensemble_info = {
                 "lgbm_prob": ml_snap.lgbm_prob,
                 "xgb_prob": ml_snap.xgb_prob,
                 "ensemble_prob": ml_snap.ensemble_prob,
+                "bayesian_posterior": bayes_res.posterior_prob,
+                "ev_net_pct": round(ev_preview.expected_value_pct * 100.0, 3),
                 "regime": ml_snap.regime,
                 "active_strategy": ml_snap.active_strategy,
+                "crew_strategy": crew_sel.strategy_id,
                 "regime_size_factor": ml_snap.regime_size_factor,
             }
             held_pos = self.db.get_position(sym)
@@ -1082,7 +1211,8 @@ class PaperTradingEngine:
                 "symbol": sym,
                 "timeframe": timeframe,
                 "price": round(live_price, 4),
-                "prob_up": ml_snap.prob_up,
+                "prob_up": round(eff_prob_up, 4),
+                "prior_prob_up": ml_snap.prob_up,
                 "lgbm_prob": ml_snap.lgbm_prob,
                 "xgb_prob": ml_snap.xgb_prob,
                 "ensemble_prob": ml_snap.ensemble_prob,
@@ -1090,8 +1220,14 @@ class PaperTradingEngine:
                 "calibrated": getattr(ml_snap, "calibrated", False),
                 "regime": ml_snap.regime,
                 "active_strategy": ml_snap.active_strategy,
+                "crew_strategy": crew_sel.strategy_id,
+                "crew_selection": crew_sel.to_dict(),
+                "bayesian": bayes_res.to_dict(),
+                "ev_evaluation": ev_preview.to_dict(),
+                "vetting": vet_preview.to_dict(),
                 "regime_size_factor": ml_snap.regime_size_factor,
-                "signal": ml_snap.signal,
+                "signal": eff_signal,
+                "raw_ml_signal": ml_snap.signal,
                 "confidence": ml_snap.confidence,
                 "technicals": ml_snap.technicals,
                 "derivatives": deriv_snap,
@@ -1101,16 +1237,16 @@ class PaperTradingEngine:
             # Case A: Open position & ML emits opposite exit signal -> close position
             held_side = str(held_pos.get("side", "LONG")).upper() if held_pos is not None else "LONG"
             should_signal_close = held_pos is not None and (
-                (held_side == "LONG" and ml_snap.signal == "SELL")
-                or (held_side == "SHORT" and ml_snap.signal == "BUY")
+                (held_side == "LONG" and eff_signal == "SELL")
+                or (held_side == "SHORT" and eff_signal == "BUY")
             )
             if held_pos is not None and should_signal_close:
                 news = self.news_feed.fetch_recent_news(sym, limit=6)
                 env = self.gemini_validator.validate_signal(
                     symbol=sym,
                     timeframe=timeframe,
-                    ml_signal=ml_snap.signal,
-                    ml_prob_up=ml_snap.prob_up,
+                    ml_signal=eff_signal,
+                    ml_prob_up=eff_prob_up,
                     technicals=ml_snap.technicals,
                     news_items=news,
                     force_refresh=force_ai,
@@ -1123,8 +1259,8 @@ class PaperTradingEngine:
                 ai_log_id = self.db.insert_ai_log(
                     symbol=sym,
                     timeframe=timeframe,
-                    ml_prob_up=ml_snap.prob_up,
-                    ml_signal=ml_snap.signal,
+                    ml_prob_up=eff_prob_up,
+                    ml_signal=eff_signal,
                     decision=env.result.decision,
                     sentiment_score=env.result.sentiment_score,
                     confidence=env.result.confidence,
@@ -1141,31 +1277,54 @@ class PaperTradingEngine:
                 events.append({"symbol": sym, "action": close_action, "trade": trade_info})
                 continue
 
-            # Case B: Flat & ML emits BUY (LONG) or SELL (Futures SHORT) -> check gates -> Gemini -> enter
+            # Case B: Flat & ML+Bayes emits BUY (LONG) or SELL (Futures SHORT) -> vetting -> EV -> Gemini -> Risk -> enter
             can_open_short = (
                 self.config.market_type == "futures"
                 and self.config.enable_short_selling
-                and ml_snap.signal == "SELL"
+                and eff_signal == "SELL"
             )
-            if held_pos is None and (ml_snap.signal == "BUY" or can_open_short):
+            if held_pos is None and (eff_signal == "BUY" or can_open_short):
+                self.funnel_tracker.record_stage("ml_signal")
                 entry_pos_side = "SHORT" if can_open_short else "LONG"
                 fresh_ok, fresh_msg = self._check_data_freshness(sym, df, timeframe)
                 if not fresh_ok:
+                    self.funnel_tracker.record_rejection("STALE_DATA")
                     events.append({"symbol": sym, "action": "STALE_DATA_BLOCKED", "reason": fresh_msg})
                     continue
 
                 state_pre = self.db.get_account_state()
                 cool_ok, cool_msg = self._check_loss_cooldown(state_pre)
                 if not cool_ok:
+                    self.funnel_tracker.record_rejection("LOSS_COOLDOWN")
                     events.append({"symbol": sym, "action": "LOSS_COOLDOWN_BLOCKED", "reason": cool_msg})
                     continue
+
+                if not crew_sel.allowed:
+                    self.funnel_tracker.record_rejection("CREW_PAUSED")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, f"Crew {crew_sel.strategy_id} dijeda")
+                    events.append({"symbol": sym, "action": "CREW_PAUSED", "reason": crew_sel.reason})
+                    continue
+
+                if not vet_preview.passed:
+                    self.funnel_tracker.record_rejection("VETTING_BLOCKED")
+                    self.pipeline_tracker.update("VETTING", "BLOCKED", sym, vet_preview.summary)
+                    events.append({"symbol": sym, "action": "VETTING_BLOCKED", "reason": vet_preview.summary})
+                    continue
+                self.funnel_tracker.record_stage("vetting_pass")
+
+                if not ev_preview.approved:
+                    self.funnel_tracker.record_rejection("EV_GATE_BLOCKED")
+                    self.pipeline_tracker.update("EV_KELLY", "BLOCKED", sym, ev_preview.reason)
+                    events.append({"symbol": sym, "action": "EV_GATE_BLOCKED", "reason": ev_preview.reason})
+                    continue
+                self.funnel_tracker.record_stage("ev_pass")
 
                 news = self.news_feed.fetch_recent_news(sym, limit=6)
                 env = self.gemini_validator.validate_signal(
                     symbol=sym,
                     timeframe=timeframe,
-                    ml_signal=ml_snap.signal,
-                    ml_prob_up=ml_snap.prob_up,
+                    ml_signal=eff_signal,
+                    ml_prob_up=eff_prob_up,
                     technicals=ml_snap.technicals,
                     news_items=news,
                     force_refresh=force_ai,
@@ -1178,11 +1337,13 @@ class PaperTradingEngine:
                 equity = self._compute_equity(state["cash"], current_positions)
 
                 if env.result.decision == "VETO" or env.result.size_multiplier <= 0.0:
+                    self.funnel_tracker.record_rejection("AI_VETOED")
+                    self.pipeline_tracker.update("AI_VALIDATOR", "BLOCKED", sym, f"VETO ({env.source})")
                     self.db.insert_ai_log(
                         symbol=sym,
                         timeframe=timeframe,
-                        ml_prob_up=ml_snap.prob_up,
-                        ml_signal=ml_snap.signal,
+                        ml_prob_up=eff_prob_up,
+                        ml_signal=eff_signal,
                         decision=env.result.decision,
                         sentiment_score=env.result.sentiment_score,
                         confidence=env.result.confidence,
@@ -1197,7 +1358,7 @@ class PaperTradingEngine:
                     )
                     self.notifier.notify_ai_veto(
                         symbol=sym,
-                        ml_prob=ml_snap.prob_up,
+                        ml_prob=eff_prob_up,
                         price=live_price,
                         regime=ml_snap.regime,
                         reasoning=env.result.reasoning,
@@ -1205,7 +1366,10 @@ class PaperTradingEngine:
                     events.append({"symbol": sym, "action": "AI_VETOED"})
                     continue
 
-                combined_mult = env.result.size_multiplier * ml_snap.regime_size_factor
+                self.funnel_tracker.record_stage("ai_approved")
+                self.pipeline_tracker.update("AI_VALIDATOR", "OK", sym, f"{env.result.decision} ({env.source})")
+
+                combined_mult = env.result.size_multiplier * ml_snap.regime_size_factor * crew_sel.size_multiplier
                 returns_by_symbol = {
                     s_key: np.log(s_df["close"] / s_df["close"].shift(1)).dropna()
                     for s_key, s_df in ohlcv_by_symbol.items()
@@ -1220,11 +1384,13 @@ class PaperTradingEngine:
                     equity=equity,
                 )
                 if not corr_guard.allowed:
+                    self.funnel_tracker.record_rejection("CORRELATION_BLOCKED")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, corr_guard.reason)
                     self.db.insert_ai_log(
                         symbol=sym,
                         timeframe=timeframe,
-                        ml_prob_up=ml_snap.prob_up,
-                        ml_signal=ml_snap.signal,
+                        ml_prob_up=eff_prob_up,
+                        ml_signal=eff_signal,
                         decision=env.result.decision,
                         sentiment_score=env.result.sentiment_score,
                         confidence=env.result.confidence,
@@ -1241,6 +1407,7 @@ class PaperTradingEngine:
                     continue
                 combined_mult *= corr_guard.size_multiplier
 
+                side_win_prob = (1.0 - eff_prob_up) if entry_pos_side == "SHORT" else eff_prob_up
                 planner = (
                     self.risk_manager.plan_short_entry
                     if entry_pos_side == "SHORT"
@@ -1257,8 +1424,11 @@ class PaperTradingEngine:
                     open_positions_count=len(current_positions),
                     kill_switch=state["kill_switch"],
                     ai_size_multiplier=combined_mult,
+                    win_prob=side_win_prob,
+                    funding_rate=float((deriv_snap or {}).get("funding_rate") or 0.0),
                 )
                 if plan.approved:
+                    self.funnel_tracker.record_stage("risk_pass")
                     current_exposure = sum(
                         p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"])
                         for p in current_positions
@@ -1277,17 +1447,26 @@ class PaperTradingEngine:
                             current_total_exposure_usd=current_exposure,
                         )
                     except Exception as exc:  # noqa: BLE001
+                        self.funnel_tracker.record_rejection("BROKER_ERROR")
+                        self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, f"Broker err: {exc}")
                         self.last_error = f"Broker {entry_pos_side} error ({sym}): {exc}"
                         logger.error("Broker %s execution failed for %s: %s", entry_pos_side, sym, exc)
                         events.append({"symbol": sym, "action": "BROKER_ERROR", "reason": str(exc)})
                         continue
 
+                    self.funnel_tracker.record_stage("executed")
                     open_action = "SHORT_OPENED" if entry_pos_side == "SHORT" else "BUY_OPENED"
+                    self.pipeline_tracker.update(
+                        "RISK_EXEC",
+                        "OK",
+                        sym,
+                        f"{open_action} [{crew_sel.strategy_id}] EV {plan.ev_net_pct * 100:+.2f}%",
+                    )
                     ai_log_id = self.db.insert_ai_log(
                         symbol=sym,
                         timeframe=timeframe,
-                        ml_prob_up=ml_snap.prob_up,
-                        ml_signal=ml_snap.signal,
+                        ml_prob_up=eff_prob_up,
+                        ml_signal=eff_signal,
                         decision=env.result.decision,
                         sentiment_score=env.result.sentiment_score,
                         confidence=env.result.confidence,
@@ -1313,7 +1492,7 @@ class PaperTradingEngine:
                         highest_price=fill.fill_price,
                         atr_at_entry=ml_snap.atr,
                         ai_log_id=ai_log_id,
-                        notes=f"[{entry_pos_side} {lev}x] Ens={ml_snap.prob_up:.1%}, {ml_snap.active_strategy}, AI={env.result.decision}",
+                        notes=f"[{entry_pos_side} {lev}x · {crew_sel.strategy_id}] Bayes={eff_prob_up:.1%}, EV={plan.ev_net_pct * 100:+.2f}%, AI={env.result.decision}",
                         broker_mode=fill.broker_mode,
                         exchange_order_id=fill.exchange_order_id,
                         tp1_price=plan.tp1_price,
@@ -1326,6 +1505,7 @@ class PaperTradingEngine:
                         leverage=lev,
                         margin_used=actual_margin,
                         liquidation_price=plan.liquidation_price,
+                        strategy_id=crew_sel.strategy_id,
                     )
                     self.notifier.notify_entry(
                         symbol=f"{sym} ({entry_pos_side} {lev}x)" if (entry_pos_side == "SHORT" or lev > 1) else sym,
@@ -1333,8 +1513,8 @@ class PaperTradingEngine:
                         qty=fill.qty,
                         stop_loss=plan.stop_loss,
                         take_profit=plan.take_profit,
-                        ml_prob=ml_snap.prob_up,
-                        regime=f"{ml_snap.regime}/{ml_snap.active_strategy}",
+                        ml_prob=eff_prob_up,
+                        regime=f"{ml_snap.regime}/{crew_sel.strategy_id}",
                         ai_decision=env.result.decision,
                         broker_mode=fill.broker_mode,
                         reasoning=env.result.reasoning,
@@ -1344,6 +1524,7 @@ class PaperTradingEngine:
                             "symbol": sym,
                             "action": open_action,
                             "side": entry_pos_side,
+                            "strategy_id": crew_sel.strategy_id,
                             "leverage": lev,
                             "broker_mode": fill.broker_mode,
                             "exchange_order_id": fill.exchange_order_id,
@@ -1351,14 +1532,17 @@ class PaperTradingEngine:
                             "entry_price": round(fill.fill_price, 4),
                             "stop_loss": round(plan.stop_loss, 4),
                             "take_profit": round(plan.take_profit, 4),
+                            "ev_net_pct": round(plan.ev_net_pct * 100.0, 3),
                         }
                     )
                 else:
+                    self.funnel_tracker.record_rejection("RISK_BLOCKED")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, plan.reason)
                     self.db.insert_ai_log(
                         symbol=sym,
                         timeframe=timeframe,
-                        ml_prob_up=ml_snap.prob_up,
-                        ml_signal=ml_snap.signal,
+                        ml_prob_up=eff_prob_up,
+                        ml_signal=eff_signal,
                         decision=env.result.decision,
                         sentiment_score=env.result.sentiment_score,
                         confidence=env.result.confidence,
@@ -1434,30 +1618,94 @@ class PaperTradingEngine:
         }
 
     def analyze_symbol_sync(self, symbol: str) -> dict[str, Any]:
-        """Force fresh Ensemble + Regime + Derivatives + Gemini 4 analysis for a single symbol."""
+        """Force fresh Ensemble + Bayesian Fusion + Vetting + EV/Kelly + Gemini analysis for a single symbol."""
         sym = symbol.upper().strip()
         tf = self.config.timeframe
         df = self._fetch_enriched_ohlcv(sym, tf, self.config.history_bars)
+        self._last_ohlcv_cache[sym] = df
         price = self.market_data.fetch_ticker_price(sym)
         self.last_prices[sym] = price
         deriv_snap = self.derivatives_service.fetch_live_snapshot(sym, tf)
         self.latest_derivatives[sym] = deriv_snap
+        ob_snap = self.get_orderbook_snapshot(sym, depth=10)
 
         ml_snap = self.model_manager.predict_latest(sym, tf, df, auto_train=True)
+        bayes_res = bayesian_fuse_probability(
+            prior_prob=ml_snap.prob_up,
+            derivatives=deriv_snap,
+            orderbook=ob_snap,
+            enabled=self.config.enable_bayesian_fusion,
+        )
+        eff_prob_up = bayes_res.posterior_prob
+        eff_buy_thr = float(getattr(ml_snap, "effective_buy_threshold", self.config.buy_prob_threshold))
+        eff_sell_thr = float(getattr(ml_snap, "effective_sell_threshold", self.config.sell_prob_threshold))
+        eff_signal = (
+            ("BUY" if eff_prob_up >= eff_buy_thr else ("SELL" if eff_prob_up <= eff_sell_thr else "HOLD"))
+            if self.config.enable_bayesian_fusion
+            else ml_snap.signal
+        )
+        crew_sel = select_crew_strategy(
+            regime=ml_snap.regime,
+            signal=eff_signal,
+            derivatives=deriv_snap,
+            all_trades=self.db.get_trades(limit=200),
+            enabled=self.config.enable_strategy_crew,
+        )
+        preview_side = "SHORT" if (eff_signal == "SELL" and self.config.market_type == "futures") else "LONG"
+        safe_atr = max(float(ml_snap.atr or 0.0), price * 0.004)
+        stop_dist = max(safe_atr * self.risk_manager.params.atr_sl_mult, price * 0.008)
+        tp_dist = max(safe_atr * self.risk_manager.params.atr_tp_mult, stop_dist * 1.4)
+        preview_sl = (price + stop_dist) if preview_side == "SHORT" else max(price - stop_dist, price * 0.5)
+        preview_tp = max(price - tp_dist, price * 0.05) if preview_side == "SHORT" else (price + tp_dist)
+        ev_preview = evaluate_ev_and_kelly(
+            win_prob=(1.0 - eff_prob_up) if preview_side == "SHORT" else eff_prob_up,
+            entry_price=price,
+            stop_loss=preview_sl,
+            take_profit=preview_tp,
+            side=preview_side,
+            fee_rate=self.risk_manager.params.fee_rate,
+            slippage_rate=self.risk_manager.params.slippage_rate,
+            min_ev_edge_pct=self.config.min_ev_edge_pct,
+            enable_ev_gate=self.config.enable_ev_gate,
+            enable_kelly_sizing=self.config.enable_kelly_sizing,
+            kelly_fraction=self.config.kelly_fraction,
+            base_risk_per_trade_pct=self.config.risk_per_trade_pct,
+            funding_rate=float((deriv_snap or {}).get("funding_rate") or 0.0),
+            horizon_bars=self.config.horizon_bars,
+            is_futures=(self.config.market_type == "futures"),
+        )
+        vet_preview = evaluate_pre_trade_vetting(
+            symbol=sym,
+            side=preview_side,
+            orderbook=ob_snap,
+            derivatives=deriv_snap,
+            recent_symbol_trades=self.db.get_trades(limit=6, symbol=sym),
+            thresholds=VettingThresholds(
+                enabled=self.config.enable_microstructure_vetting,
+                max_spread_pct=self.config.max_spread_pct,
+                min_orderbook_depth_usd=self.config.vetting_min_depth_usd,
+                max_abs_funding_rate=self.config.vetting_max_abs_funding,
+                whipsaw_sl_limit=self.config.whipsaw_sl_limit,
+                whipsaw_cooldown_minutes=self.config.whipsaw_cooldown_minutes,
+            ),
+        )
         ensemble_info = {
             "lgbm_prob": ml_snap.lgbm_prob,
             "xgb_prob": ml_snap.xgb_prob,
             "ensemble_prob": ml_snap.ensemble_prob,
+            "bayesian_posterior": bayes_res.posterior_prob,
+            "ev_net_pct": round(ev_preview.expected_value_pct * 100.0, 3),
             "regime": ml_snap.regime,
             "active_strategy": ml_snap.active_strategy,
+            "crew_strategy": crew_sel.strategy_id,
             "regime_size_factor": ml_snap.regime_size_factor,
         }
         news = self.news_feed.fetch_recent_news(sym, limit=6)
         env = self.gemini_validator.validate_signal(
             symbol=sym,
             timeframe=tf,
-            ml_signal=ml_snap.signal,
-            ml_prob_up=ml_snap.prob_up,
+            ml_signal=eff_signal,
+            ml_prob_up=eff_prob_up,
             technicals=ml_snap.technicals,
             news_items=news,
             force_refresh=True,
@@ -1467,8 +1715,8 @@ class PaperTradingEngine:
         log_id = self.db.insert_ai_log(
             symbol=sym,
             timeframe=tf,
-            ml_prob_up=ml_snap.prob_up,
-            ml_signal=ml_snap.signal,
+            ml_prob_up=eff_prob_up,
+            ml_signal=eff_signal,
             decision=env.result.decision,
             sentiment_score=env.result.sentiment_score,
             confidence=env.result.confidence,
@@ -1481,18 +1729,29 @@ class PaperTradingEngine:
             price=price,
             executed_action="ON_DEMAND_ANALYSIS",
         )
+        self.pipeline_tracker.update("ML_BAYES", "OK", sym, f"Prior {bayes_res.prior_prob:.1%} → Post {bayes_res.posterior_prob:.1%}")
+        self.pipeline_tracker.update("VETTING", "OK" if vet_preview.passed else "WARN", sym, vet_preview.summary)
+        self.pipeline_tracker.update("EV_KELLY", "OK" if ev_preview.approved else "WARN", sym, f"EV {ev_preview.expected_value_pct * 100:+.2f}%")
+        self.pipeline_tracker.update("AI_VALIDATOR", "OK" if env.result.decision != "VETO" else "BLOCKED", sym, f"{env.result.decision} ({env.source})")
         self.latest_scans[sym] = {
             "symbol": sym,
             "timeframe": tf,
             "price": round(price, 4),
-            "prob_up": ml_snap.prob_up,
+            "prob_up": round(eff_prob_up, 4),
+            "prior_prob_up": ml_snap.prob_up,
             "lgbm_prob": ml_snap.lgbm_prob,
             "xgb_prob": ml_snap.xgb_prob,
             "ensemble_prob": ml_snap.ensemble_prob,
             "regime": ml_snap.regime,
             "active_strategy": ml_snap.active_strategy,
+            "crew_strategy": crew_sel.strategy_id,
+            "crew_selection": crew_sel.to_dict(),
+            "bayesian": bayes_res.to_dict(),
+            "ev_evaluation": ev_preview.to_dict(),
+            "vetting": vet_preview.to_dict(),
             "regime_size_factor": ml_snap.regime_size_factor,
-            "signal": ml_snap.signal,
+            "signal": eff_signal,
+            "raw_ml_signal": ml_snap.signal,
             "confidence": ml_snap.confidence,
             "technicals": ml_snap.technicals,
             "derivatives": deriv_snap,
@@ -1503,9 +1762,14 @@ class PaperTradingEngine:
             "symbol": sym,
             "timeframe": tf,
             "price": round(price, 4),
-            "ml_prob_up": ml_snap.prob_up,
-            "ml_signal": ml_snap.signal,
+            "ml_prob_up": round(eff_prob_up, 4),
+            "ml_signal": eff_signal,
             "ensemble": ensemble_info,
+            "bayesian": bayes_res.to_dict(),
+            "ev_evaluation": ev_preview.to_dict(),
+            "vetting": vet_preview.to_dict(),
+            "crew_selection": crew_sel.to_dict(),
+            "orderbook": ob_snap,
             "derivatives": deriv_snap,
             "technicals": ml_snap.technicals,
             "validation": env.result.model_dump(),
@@ -1622,6 +1886,7 @@ class PaperTradingEngine:
             leverage=pos_lev,
             margin_used=remaining_margin,
             liquidation_price=pos_liq,
+            strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
         )
         trade_id = self.db.insert_trade(
             symbol=sym,
@@ -1638,6 +1903,7 @@ class PaperTradingEngine:
             ai_log_id=pos.get("ai_log_id"),
             broker_mode=broker_mode,
             exchange_order_id=order_id,
+            strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
         )
         self.notifier.notify_exit(
             symbol=sym,
@@ -1746,6 +2012,7 @@ class PaperTradingEngine:
             ai_log_id=ai_log_id or pos.get("ai_log_id"),
             broker_mode=broker_mode,
             exchange_order_id=order_id,
+            strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
         )
         self.notifier.notify_exit(
             symbol=sym,
@@ -1788,6 +2055,53 @@ class PaperTradingEngine:
             for p in positions
         )
         return float(cash) + float(pos_val)
+
+    def get_orderbook_snapshot(self, symbol: str, depth: int = 10) -> dict[str, Any]:
+        """Fetch live (or deterministic fallback) order book snapshot and cache it."""
+        sym = symbol.upper().strip()
+        ob = self.market_data.fetch_order_book(sym, depth=depth)
+        self.latest_orderbooks[sym] = ob
+        return ob
+
+    def get_quant_telemetry(self, refresh_correlation: bool = False) -> dict[str, Any]:
+        """Return live Decision Funnel, Pipeline Status, Strategy Crew, Correlation Matrix & Milestones."""
+        state = self.db.get_account_state()
+        positions = self.db.get_positions()
+        trades = self.db.get_trades(limit=500)
+        equity = self._compute_equity(state["cash"], positions)
+        peak_equity = max(state["peak_equity"], equity)
+
+        if refresh_correlation or not self.latest_correlations.get("available"):
+            ohlcv_map: dict[str, Any] = dict(self._last_ohlcv_cache)
+            for sym in self.config.watchlist_symbols:
+                if sym not in ohlcv_map:
+                    try:
+                        ohlcv_map[sym] = self.market_data.fetch_ohlcv(
+                            sym, timeframe=self.config.timeframe, limit=180, use_cache=True
+                        )
+                    except Exception:  # noqa: BLE001
+                        continue
+            self.latest_correlations = compute_watchlist_correlation_matrix(
+                ohlcv_map, warn_threshold=self.config.max_pair_correlation
+            )
+
+        return {
+            "funnel": self.funnel_tracker.to_dict(),
+            "pipeline_status": self.pipeline_tracker.to_list(),
+            "strategy_crew": build_crew_overview(
+                trades=trades,
+                open_positions=positions,
+                latest_scans=self.latest_scans,
+                enabled=self.config.enable_strategy_crew,
+            ),
+            "correlation_matrix": self.latest_correlations,
+            "equity_milestones": compute_equity_milestones(
+                initial_capital=state["initial_capital"],
+                equity=equity,
+                peak_equity=peak_equity,
+                max_total_drawdown_pct=self.config.max_total_drawdown_pct,
+            ),
+        }
 
     def get_portfolio_summary(self, refresh_prices: bool = False) -> dict[str, Any]:
         """Build complete portfolio status & v5 telemetry payload for the dashboard."""
@@ -1925,6 +2239,22 @@ class PaperTradingEngine:
             "positions": enriched_positions,
             "latest_scans": list(self.latest_scans.values()),
             "latest_derivatives": self.latest_derivatives,
+            "quant_telemetry": {
+                "funnel": self.funnel_tracker.to_dict(),
+                "pipeline_status": self.pipeline_tracker.to_list(),
+                "strategy_crew": build_crew_overview(
+                    trades=trades,
+                    open_positions=positions,
+                    latest_scans=self.latest_scans,
+                    enabled=self.config.enable_strategy_crew,
+                ),
+                "equity_milestones": compute_equity_milestones(
+                    initial_capital=initial,
+                    equity=equity,
+                    peak_equity=peak_equity,
+                    max_total_drawdown_pct=self.config.max_total_drawdown_pct,
+                ),
+            },
             "last_cycle_at": self.last_cycle_at,
             "last_error": self.last_error,
         }

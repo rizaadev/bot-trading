@@ -269,6 +269,13 @@ def create_app(
             market_type=cfg.market_type,
             enable_short_selling=cfg.enable_short_selling,
             leverage=cfg.futures_leverage,
+            enable_correlation_guard=cfg.enable_correlation_guard,
+            max_pair_correlation=cfg.max_pair_correlation,
+            max_portfolio_heat_pct=cfg.max_portfolio_heat_pct,
+            enable_ev_gate=cfg.enable_ev_gate,
+            min_ev_edge_pct=cfg.min_ev_edge_pct,
+            enable_kelly_sizing=cfg.enable_kelly_sizing,
+            kelly_fraction=cfg.kelly_fraction,
         )
     )
     engine = PaperTradingEngine(
@@ -492,6 +499,18 @@ def create_app(
         sym = _normalize_symbol(symbol)
         return await asyncio.to_thread(derivatives_service.fetch_live_snapshot, sym, cfg.timeframe)
 
+    @app.get("/api/market/orderbook")
+    async def get_market_orderbook(
+        symbol: str = Query(default="BTC/USDT"),
+        depth: int = Query(default=10, ge=3, le=25),
+    ) -> dict[str, Any]:
+        sym = _normalize_symbol(symbol)
+        return await asyncio.to_thread(engine.get_orderbook_snapshot, sym, depth)
+
+    @app.get("/api/quant/telemetry")
+    async def get_quant_telemetry(refresh_correlation: bool = Query(default=False)) -> dict[str, Any]:
+        return await asyncio.to_thread(engine.get_quant_telemetry, refresh_correlation)
+
     @app.get("/api/market")
     async def get_market_chart(
         symbol: str = Query(default="BTC/USDT"),
@@ -604,6 +623,7 @@ def create_app(
                 "mean_rev_score": mr_score,
             },
             "latest_scan": engine.latest_scans.get(sym),
+            "orderbook": await asyncio.to_thread(engine.get_orderbook_snapshot, sym, 8),
             "position": pos,
         }
 
@@ -702,6 +722,7 @@ def create_app(
         await engine.pause()
         db.reset_account(initial_capital=req.initial_capital)
         engine.latest_scans.clear()
+        engine.funnel_tracker.reset()
         summary = await asyncio.to_thread(engine.get_portfolio_summary, False)
         await ws_manager.broadcast({"type": "account_reset", "data": summary})
         return {"status": "reset", "summary": summary}

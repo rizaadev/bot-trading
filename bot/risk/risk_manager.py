@@ -8,6 +8,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from bot.quant.ev_kelly import evaluate_ev_and_kelly
+
 
 @dataclass
 class RiskParams:
@@ -33,6 +35,10 @@ class RiskParams:
     enable_correlation_guard: bool = True
     max_pair_correlation: float = 0.85
     max_portfolio_heat_pct: float = 0.06
+    enable_ev_gate: bool = True
+    min_ev_edge_pct: float = 0.0005
+    enable_kelly_sizing: bool = False
+    kelly_fraction: float = 0.25
 
 
 @dataclass
@@ -63,6 +69,8 @@ class PositionOrderPlan:
     leverage: int = 1
     margin_required: float = 0.0
     liquidation_price: float = 0.0
+    ev_net_pct: float = 0.0
+    kelly_multiplier: float = 1.0
 
 
 @dataclass
@@ -136,6 +144,8 @@ class RiskManager:
         open_positions_count: int,
         kill_switch: bool = False,
         ai_size_multiplier: float = 1.0,
+        win_prob: float | None = None,
+        funding_rate: float = 0.0,
     ) -> PositionOrderPlan:
         """Compute ATR-sized LONG entry plan under strict risk & margin limits."""
         allowed, breaker_reason = self.check_circuit_breakers(
@@ -182,10 +192,41 @@ class RiskManager:
         take_profit = effective_entry + tp_distance
         liq_price = effective_entry * max(0.05, 1.0 - 0.90 / lev) if self.params.market_type == "futures" else 0.0
 
-        risk_budget = equity * self.params.risk_per_trade_pct * mult
+        ev_net_pct = 0.0
+        kelly_mult = 1.0
+        if win_prob is not None:
+            ev_res = evaluate_ev_and_kelly(
+                win_prob=float(win_prob),
+                entry_price=effective_entry,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                side="LONG",
+                fee_rate=self.params.fee_rate,
+                slippage_rate=self.params.slippage_rate,
+                min_ev_edge_pct=self.params.min_ev_edge_pct,
+                enable_ev_gate=self.params.enable_ev_gate,
+                enable_kelly_sizing=self.params.enable_kelly_sizing,
+                kelly_fraction=self.params.kelly_fraction,
+                base_risk_per_trade_pct=self.params.risk_per_trade_pct,
+                funding_rate=funding_rate,
+                is_futures=(self.params.market_type == "futures"),
+            )
+            ev_net_pct = ev_res.expected_value_pct
+            kelly_mult = ev_res.kelly_size_multiplier
+            if not ev_res.approved:
+                return PositionOrderPlan(
+                    approved=False,
+                    reason=ev_res.reason,
+                    symbol=symbol,
+                    side="LONG",
+                    ev_net_pct=ev_net_pct,
+                    kelly_multiplier=kelly_mult,
+                )
+
+        risk_budget = equity * self.params.risk_per_trade_pct * mult * kelly_mult
         qty_by_risk = risk_budget / stop_distance
 
-        max_notional_cap = equity * self.params.max_position_pct * mult * lev
+        max_notional_cap = equity * self.params.max_position_pct * min(1.0, mult) * lev
         max_cash_notional = (cash * lev) / (1.0 + self.params.fee_rate * lev)
         allowed_notional = min(qty_by_risk * effective_entry, max_notional_cap, max_cash_notional)
 
@@ -195,6 +236,8 @@ class RiskManager:
                 reason=f"Ukuran order (${allowed_notional:.2f}) di bawah batas minimum (${self.params.min_order_notional:.2f}).",
                 symbol=symbol,
                 side="LONG",
+                ev_net_pct=ev_net_pct,
+                kelly_multiplier=kelly_mult,
             )
 
         qty = allowed_notional / effective_entry
@@ -221,6 +264,8 @@ class RiskManager:
             leverage=lev,
             margin_required=margin_required,
             liquidation_price=liq_price,
+            ev_net_pct=ev_net_pct,
+            kelly_multiplier=kelly_mult,
         )
 
     def plan_short_entry(
@@ -235,6 +280,8 @@ class RiskManager:
         open_positions_count: int,
         kill_switch: bool = False,
         ai_size_multiplier: float = 1.0,
+        win_prob: float | None = None,
+        funding_rate: float = 0.0,
     ) -> PositionOrderPlan:
         """Compute ATR-sized Perpetual Futures SHORT entry plan with isolated liquidation guard."""
         allowed, breaker_reason = self.check_circuit_breakers(
@@ -292,10 +339,41 @@ class RiskManager:
                 side="SHORT",
             )
 
-        risk_budget = equity * self.params.risk_per_trade_pct * mult
+        ev_net_pct = 0.0
+        kelly_mult = 1.0
+        if win_prob is not None:
+            ev_res = evaluate_ev_and_kelly(
+                win_prob=float(win_prob),
+                entry_price=effective_entry,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                side="SHORT",
+                fee_rate=self.params.fee_rate,
+                slippage_rate=self.params.slippage_rate,
+                min_ev_edge_pct=self.params.min_ev_edge_pct,
+                enable_ev_gate=self.params.enable_ev_gate,
+                enable_kelly_sizing=self.params.enable_kelly_sizing,
+                kelly_fraction=self.params.kelly_fraction,
+                base_risk_per_trade_pct=self.params.risk_per_trade_pct,
+                funding_rate=funding_rate,
+                is_futures=True,
+            )
+            ev_net_pct = ev_res.expected_value_pct
+            kelly_mult = ev_res.kelly_size_multiplier
+            if not ev_res.approved:
+                return PositionOrderPlan(
+                    approved=False,
+                    reason=ev_res.reason,
+                    symbol=symbol,
+                    side="SHORT",
+                    ev_net_pct=ev_net_pct,
+                    kelly_multiplier=kelly_mult,
+                )
+
+        risk_budget = equity * self.params.risk_per_trade_pct * mult * kelly_mult
         qty_by_risk = risk_budget / stop_distance
 
-        max_notional_cap = equity * self.params.max_position_pct * mult * lev
+        max_notional_cap = equity * self.params.max_position_pct * min(1.0, mult) * lev
         max_cash_notional = (cash * lev) / (1.0 + self.params.fee_rate * lev)
         allowed_notional = min(qty_by_risk * effective_entry, max_notional_cap, max_cash_notional)
 
@@ -305,6 +383,8 @@ class RiskManager:
                 reason=f"Ukuran order SHORT (${allowed_notional:.2f}) di bawah batas minimum (${self.params.min_order_notional:.2f}).",
                 symbol=symbol,
                 side="SHORT",
+                ev_net_pct=ev_net_pct,
+                kelly_multiplier=kelly_mult,
             )
 
         qty = allowed_notional / effective_entry
@@ -331,6 +411,8 @@ class RiskManager:
             leverage=lev,
             margin_required=margin_required,
             liquidation_price=liq_price,
+            ev_net_pct=ev_net_pct,
+            kelly_multiplier=kelly_mult,
         )
 
     def evaluate_partial_tp1(

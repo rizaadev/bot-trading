@@ -18,7 +18,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=7.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=7.3" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -37,7 +37,7 @@
         <div class="brand-copy" style="flex:1;">
           <div class="brand-row">
             <span class="brand-name">OCTAVIQ</span>
-            <span class="ver-tag mono">v7.2</span>
+            <span class="ver-tag mono">v7.3</span>
           </div>
           <div class="brand-sub mono">Terminal Trading Kuantitatif &amp; AI</div>
         </div>
@@ -88,7 +88,7 @@
         <div class="brand-copy">
           <div class="brand-row">
             <span class="brand-name">OCTAVIQ</span>
-            <span class="ver-tag mono">v7.2</span>
+            <span class="ver-tag mono">v7.3</span>
           </div>
           <div class="brand-sub mono">Hybrid ML &amp; Multi-AI Bot</div>
         </div>
@@ -320,7 +320,36 @@
               </div>
             </div>
 
-            <div id="mainChart" class="chart-canvas chart-canvas-lg"></div>
+            <div class="chart-ob-split">
+              <div id="mainChart" class="chart-canvas chart-canvas-lg"></div>
+              <aside id="miniOrderBookPane" class="ob-side-pane" aria-label="Order Book &amp; Quant Signal">
+                <div class="ob-head">
+                  <span class="ob-title mono">ORDER BOOK DEPTH</span>
+                  <span id="obSpreadBadge" class="stamp stamp-muted">SPR --</span>
+                </div>
+                <div id="obAsksList" class="ob-levels ob-asks mono"></div>
+                <div class="ob-mid-bar mono">
+                  <span id="obMidPrice">--</span>
+                  <span id="obObiText" class="text-muted">OBI --</span>
+                </div>
+                <div id="obBidsList" class="ob-levels ob-bids mono"></div>
+                <div class="ob-obi-meter">
+                  <div class="ob-obi-labels mono">
+                    <span class="text-pos">BID <strong id="obBidDepth">--</strong></span>
+                    <span class="text-neg">ASK <strong id="obAskDepth">--</strong></span>
+                  </div>
+                  <div class="ob-obi-track">
+                    <div id="obObiFill" class="ob-obi-fill" style="width:50%;"></div>
+                  </div>
+                </div>
+                <div class="ob-quant-box mono">
+                  <div class="ob-q-row"><span>BAYES POSTERIOR</span><strong id="qBayesVal">--</strong></div>
+                  <div class="ob-q-row"><span>EV_NET / KELLY</span><strong id="qEvVal">--</strong></div>
+                  <div class="ob-q-row"><span>VETTING GUARD</span><strong id="qVetVal">--</strong></div>
+                  <div class="ob-q-row"><span>CREW ASSIGNED</span><strong id="qCrewVal">--</strong></div>
+                </div>
+              </aside>
+            </div>
 
             <!-- Baris Indikator Teknikal & Derivatif Koin Terpilih -->
             <div class="telemetry-matrix">
@@ -364,6 +393,35 @@
             </div>
           </section>
 
+          <!-- Decision Funnel Real-Time -->
+          <section id="decisionFunnelPane" class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">DECISION FUNNEL REAL-TIME (CORONG PENYARINGAN SINYAL)</h2>
+              <div class="head-inline">
+                <span id="funnelCyclesBadge" class="stamp stamp-muted">0 SIKLUS</span>
+                <span id="funnelPassBadge" class="stamp stamp-tech">PASS: 0.0%</span>
+              </div>
+            </div>
+            <div class="pane-body">
+              <div id="decisionFunnelBar" class="funnel-grid">
+                <div class="empty-box">Menunggu siklus scan pertama untuk menampilkan statistik corong keputusan.</div>
+              </div>
+              <div id="funnelRejectionsRow" class="funnel-rejections mono hidden"></div>
+            </div>
+          </section>
+
+          <!-- Pipeline Status Strip & Multi-Strategy Crew -->
+          <section id="crewPipelinePane" class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">PIPELINE STATUS &amp; MULTI-STRATEGY CREW</h2>
+              <span id="crewActiveBadge" class="stamp stamp-pos">4 STRATEGIES READY</span>
+            </div>
+            <div class="pane-body stack-form">
+              <div id="pipelineStripGrid" class="pipeline-strip-grid"></div>
+              <div id="strategyCrewGrid" class="crew-cards-grid"></div>
+            </div>
+          </section>
+
           <!-- Baris Status Agen Sentinel & Log Aktivitas Detik-ke-Detik -->
           <section class="pane-block sentinel-pane">
             <div class="pane-head">
@@ -396,7 +454,8 @@
           <div class="subtab-rail" role="tablist" aria-label="Kategori Portofolio">
             <button class="subtab-btn mono active" data-subtab="pos-open" type="button">01 · POSISI TERBUKA AKTIF</button>
             <button class="subtab-btn mono" data-subtab="pos-history" type="button">02 · RIWAYAT TRANSAKSI SELESAI</button>
-            <button class="subtab-btn mono" data-subtab="pos-equity" type="button">03 · KURVA PERTUMBUHAN EKUITAS</button>
+            <button class="subtab-btn mono" data-subtab="pos-equity" type="button">03 · KURVA EKUITAS &amp; MILESTONE</button>
+            <button class="subtab-btn mono" data-subtab="pos-corr" type="button">04 · PETA KORELASI WATCHLIST</button>
           </div>
 
           <section id="subtab-pos-open" class="subtab-panel active">
@@ -462,8 +521,17 @@
 
           <section id="subtab-pos-equity" class="subtab-panel">
             <div class="section-guide">
-              <strong>Kurva Pertumbuhan Ekuitas:</strong> Grafik perkembangan nilai total akun Anda (kas ditambah nilai posisi berjalan) dari waktu ke waktu selama forward test.
+              <strong>Kurva Pertumbuhan Ekuitas &amp; Target Milestone:</strong> Grafik perkembangan nilai total akun Anda (kas ditambah nilai posisi berjalan) lengkap dengan progres milestone pertumbuhan dan batas keamanan drawdown.
             </div>
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">TARGET MILESTONE EKUITAS &amp; BUFFER DRAWDOWN</h2>
+                <span id="milestoneMultBadge" class="stamp stamp-tech">1.00x</span>
+              </div>
+              <div id="equityMilestonesBox" class="pane-body">
+                <div class="empty-box">Memuat data milestone ekuitas...</div>
+              </div>
+            </section>
             <section class="pane-block">
               <div class="pane-head">
                 <h2 class="pane-title mono">GRAFIK EKUITAS PORTOFOLIO REAL-TIME</h2>
@@ -471,6 +539,24 @@
               </div>
               <div class="pane-body">
                 <div id="paperEquityChart" class="chart-canvas chart-canvas-md"></div>
+              </div>
+            </section>
+          </section>
+
+          <section id="subtab-pos-corr" class="subtab-panel">
+            <div class="section-guide">
+              <strong>Peta Korelasi Watchlist Real-Time:</strong> Mengukur korelasi return antar-pasangan koin (120 candle terakhir) yang dipakai langsung oleh <em>Correlation Guard</em> untuk mencegah eksposur ganda pada koin yang bergerak identik.
+            </div>
+            <section class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">MATRIKS KORELASI WATCHLIST AKTIF</h2>
+                <div class="head-inline">
+                  <span id="liveCorrWarnBadge" class="stamp stamp-muted">CEK KORELASI</span>
+                  <button id="btnRefreshCorr" class="btn btn-secondary btn-sm" type="button">Hitung Ulang Korelasi</button>
+                </div>
+              </div>
+              <div id="liveCorrWrap" class="table-wrap">
+                <div class="empty-box">Memuat matriks korelasi watchlist...</div>
               </div>
             </section>
           </section>
@@ -958,6 +1044,16 @@
                 <table class="data-table">
                   <thead><tr><th>REZIM PASAR</th><th class="num">TRADES</th><th class="num">WIN RATE</th><th class="num">TOTAL PNL</th><th class="num">RATA-RATA %</th></tr></thead>
                   <tbody id="anaRegimeBody"><tr><td colspan="5" class="empty-cell">Belum ada transaksi selesai.</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="pane-block">
+              <div class="pane-head"><h2 class="pane-title mono">PERFORMA BERDASARKAN STRATEGY CREW</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>STRATEGY CREW</th><th class="num">TRADES</th><th class="num">WIN RATE</th><th class="num">TOTAL PNL</th><th class="num">RATA-RATA %</th></tr></thead>
+                  <tbody id="anaStrategyBody"><tr><td colspan="5" class="empty-cell">Belum ada transaksi selesai.</td></tr></tbody>
                 </table>
               </div>
             </div>
@@ -1556,6 +1652,59 @@
                   </div>
                 </div>
               </section>
+
+              <section class="pane-block">
+                <div class="pane-head">
+                  <h2 class="pane-title mono">QUANT GATES: EV_NET, FRACTIONAL KELLY &amp; PRE-TRADE VETTING</h2>
+                  <span class="stamp stamp-tech">v7.3 QUANT GUARD</span>
+                </div>
+                <div class="pane-body stack-form">
+                  <div class="two-col">
+                    <label class="switch-row">
+                      <input id="setEnableEvGate" type="checkbox" class="switch-input" checked />
+                      <span>Aktifkan Expected Value Gate (tolak entry jika EV_net ≤ batas minimum)</span>
+                    </label>
+                    <label class="switch-row">
+                      <input id="setEnableKelly" type="checkbox" class="switch-input" />
+                      <span>Aktifkan Fractional Kelly Sizing (skalakan ukuran posisi sesuai edge)</span>
+                    </label>
+                  </div>
+                  <div class="two-col">
+                    <label>
+                      <span>MINIMUM EV_NET BERSIH SETELAH BIAYA (%)</span>
+                      <input id="setMinEvEdgePct" type="number" class="text-input mono" step="0.01" min="-1.0" max="5.0" value="0.05" />
+                    </label>
+                    <label>
+                      <span>FRAKSI KELLY (0.25 = QUARTER-KELLY)</span>
+                      <input id="setKellyFraction" type="number" class="text-input mono" step="0.05" min="0.05" max="1.0" value="0.25" />
+                    </label>
+                  </div>
+                  <label class="switch-row">
+                    <input id="setEnableVetting" type="checkbox" class="switch-input" checked />
+                    <span>Aktifkan Pre-Trade Microstructure Vetting (Orderbook Depth, OBI Wall, Funding &amp; Anti-Whipsaw)</span>
+                  </label>
+                  <div class="two-col">
+                    <label>
+                      <span>KEDALAMAN ORDER BOOK MINIMUM ($ USD)</span>
+                      <input id="setVettingMinDepth" type="number" class="text-input mono" step="5000" min="1000" max="50000000" value="25000" />
+                    </label>
+                    <label>
+                      <span>BATAS FUNDING RATE EKSTREM (% / 8J)</span>
+                      <input id="setVettingMaxFunding" type="number" class="text-input mono" step="0.01" min="0.02" max="2.0" value="0.15" />
+                    </label>
+                  </div>
+                  <div class="two-col">
+                    <label>
+                      <span>BATAS SL BERUNTUN PER KOIN (ANTI-WHIPSAW)</span>
+                      <input id="setWhipsawLimit" type="number" class="text-input mono" step="1" min="1" max="10" value="2" />
+                    </label>
+                    <label>
+                      <span>JEDA COOLDOWN WHIPSAW PER KOIN (MENIT)</span>
+                      <input id="setWhipsawCooldown" type="number" class="text-input mono" step="5" min="5" max="1440" value="90" />
+                    </label>
+                  </div>
+                </div>
+              </section>
             </div>
 
             <!-- KATEGORI 05: MESIN ML & INDIKATOR -->
@@ -1594,6 +1743,14 @@
                   <label class="switch-row">
                     <input id="setEnableRegime" type="checkbox" class="switch-input" checked />
                     <span>Aktifkan Penyesuaian Otomatis Rezim Pasar (Trending / Sideways / Volatil)</span>
+                  </label>
+                  <label class="switch-row">
+                    <input id="setBayesianFusion" type="checkbox" class="switch-input" checked />
+                    <span>Aktifkan Bayesian Signal Fusion (gabungkan prior ML + OBI + Funding/OI via log-odds)</span>
+                  </label>
+                  <label class="switch-row">
+                    <input id="setStrategyCrew" type="checkbox" class="switch-input" checked />
+                    <span>Aktifkan Multi-Strategy Crew &amp; Auto-Throttle (Trend Rider, Dip Hunter, Breakout, Contrarian)</span>
                   </label>
                   <label class="switch-row">
                     <input id="setAutoRetrain" type="checkbox" class="switch-input" checked />
@@ -1758,7 +1915,7 @@
 
   <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/static/sentinel.js?v=7.2"></script>
-  <script src="/static/app.js?v=7.2"></script>
+  <script src="/static/sentinel.js?v=7.3"></script>
+  <script src="/static/app.js?v=7.3"></script>
 </body>
 </html>
