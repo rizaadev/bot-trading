@@ -203,7 +203,18 @@ async function apiFetch(url, options = {}) {
     throw new Error(data.detail || "Autentikasi diperlukan.");
   }
   if (!res.ok) {
-    throw new Error(data.detail || `HTTP ${res.status}`);
+    let errMsg = `HTTP ${res.status}`;
+    if (typeof data.detail === "string" && data.detail.trim()) {
+      errMsg = data.detail;
+    } else if (Array.isArray(data.detail) && data.detail.length) {
+      errMsg = data.detail
+        .map((it) => {
+          const fld = Array.isArray(it?.loc) ? it.loc.slice(1).join(".") : "field";
+          return `${fld}: ${it?.msg || "nilai tidak valid"}`;
+        })
+        .join("; ");
+    }
+    throw new Error(errMsg);
   }
   return data;
 }

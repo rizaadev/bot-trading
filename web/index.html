@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=7.4" />
+  <link rel="stylesheet" href="/static/styles.css?v=7.5" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -1248,7 +1248,7 @@
             <button class="subtab-btn mono" data-subtab="cfg-ops" type="button">07 · SERVER &amp; AKUN</button>
           </div>
 
-          <form id="settingsForm" class="settings-single-wrap">
+          <form id="settingsForm" class="settings-single-wrap" novalidate>
             <!-- Baris Simpan Sticky yang Selalu Terlihat di Pengaturan -->
             <div class="action-strip settings-strip-sticky">
               <div class="head-inline">
@@ -1712,7 +1712,7 @@
                   <div class="two-col">
                     <label>
                       <span>KEDALAMAN ORDER BOOK MINIMUM ($ USD)</span>
-                      <input id="setVettingMinDepth" type="number" class="text-input mono" step="5000" min="1000" max="50000000" value="25000" />
+                      <input id="setVettingMinDepth" type="number" class="text-input mono" step="1000" min="1000" max="50000000" value="25000" />
                     </label>
                     <label>
                       <span>BATAS FUNDING RATE EKSTREM (% / 8J)</span>
@@ -1941,7 +1941,7 @@
 
   <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/static/sentinel.js?v=7.4"></script>
-  <script src="/static/app.js?v=7.4"></script>
+  <script src="/static/sentinel.js?v=7.5"></script>
+  <script src="/static/app.js?v=7.5"></script>
 </body>
 </html>

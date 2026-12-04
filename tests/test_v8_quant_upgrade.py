@@ -687,5 +687,30 @@ def test_api_multi_asset_presets_and_market_chart(tmp_path):
             assert len(mkt.json()["candles"]) >= 80
 
 
+def test_settings_form_has_no_hidden_step_validation_trap():
+    import re
+    from decimal import Decimal
+    from pathlib import Path
+
+    html = Path("web/index.html").read_text(encoding="utf-8")
+    assert 'id="settingsForm"' in html
+    form_tag = re.search(r'<form[^>]*id="settingsForm"[^>]*>', html).group(0)
+    assert "novalidate" in form_tag
+
+    sec = html.split('id="settingsForm"')[1].split("</form>")[0]
+    for m in re.finditer(r"<input\b([^>]+)>", sec):
+        attrs = dict(re.findall(r'(\w+(?:-\w+)?)\s*=\s*"([^"]*)"', m.group(1)))
+        if attrs.get("type") != "number":
+            continue
+        mn, mx, st, val = attrs.get("min"), attrs.get("max"), attrs.get("step"), attrs.get("value")
+        if st and st != "any" and val is not None:
+            base = Decimal(mn) if mn is not None else Decimal("0")
+            assert (Decimal(val) - base) % Decimal(st) == 0, f"Step mismatch on {attrs.get('id')}"
+        if mn is not None and val is not None:
+            assert Decimal(val) >= Decimal(mn)
+        if mx is not None and val is not None:
+            assert Decimal(val) <= Decimal(mx)
+
+
 
 
