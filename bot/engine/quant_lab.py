@@ -11,7 +11,12 @@ import pandas as pd
 
 from bot.ml.model import SignalModelManager
 from bot.ml.regime import blend_signal_with_regime
-from bot.quant import bayesian_fuse_probability, select_crew_strategy
+from bot.quant import (
+    bayesian_fuse_probability,
+    find_post_macro_event,
+    generate_macro_events_for_range,
+    select_crew_strategy,
+)
 from bot.risk.risk_manager import RiskManager, RiskParams
 
 BARS_PER_YEAR: dict[str, float] = {
@@ -312,6 +317,14 @@ def run_portfolio_backtest(
     equity_curve: list[dict[str, Any]] = []
     total_fees = 0.0
     max_dd = 0.0
+    macro_events = (
+        generate_macro_events_for_range(
+            datetime.fromtimestamp(int(timeline[0]) / 1000.0, tz=timezone.utc),
+            datetime.fromtimestamp(int(timeline[-1]) / 1000.0, tz=timezone.utc),
+        )
+        if len(timeline) > 0
+        else []
+    )
 
     for i, ts_ms in enumerate(timeline):
         bar_day = _ms_to_date(int(ts_ms))
@@ -618,12 +631,20 @@ def run_portfolio_backtest(
                 sig = "BUY" if score_prob >= eff_buy_t else ("SELL" if score_prob <= eff_sell_t else "HOLD")
 
                 if sym_u not in positions and sig == "BUY":
+                    bar_dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=timezone.utc)
+                    post_macro = (
+                        find_post_macro_event(sym_u, bar_dt, events=macro_events)
+                        if macro_events
+                        else None
+                    )
                     crew_sel = select_crew_strategy(
                         regime=reg_label,
                         signal=sig,
                         derivatives=bar_deriv,
                         all_trades=list(reversed(trades)),
                         enabled=enable_strategy_crew,
+                        technicals=row_dict,
+                        macro_post_event=post_macro,
                     )
                     if enable_strategy_crew and not crew_sel.allowed:
                         continue

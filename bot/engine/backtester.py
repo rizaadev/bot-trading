@@ -11,7 +11,13 @@ import pandas as pd
 
 from bot.ml.model import SignalModelManager
 from bot.ml.regime import blend_signal_with_regime, summarize_regime_distribution
-from bot.quant import bayesian_fuse_probability, get_crew_sl_tp_factors, select_crew_strategy
+from bot.quant import (
+    bayesian_fuse_probability,
+    find_post_macro_event,
+    generate_macro_events_for_range,
+    get_crew_sl_tp_factors,
+    select_crew_strategy,
+)
 from bot.risk.risk_manager import RiskManager, RiskParams
 
 BARS_PER_YEAR: dict[str, float] = {
@@ -213,6 +219,14 @@ def simulate_oos_backtest(
         )
 
     n_bars = len(sim_df)
+    macro_events = (
+        generate_macro_events_for_range(
+            datetime.fromtimestamp(int(sim_df["timestamp"].iloc[0]) / 1000.0, tz=timezone.utc),
+            datetime.fromtimestamp(int(sim_df["timestamp"].iloc[-1]) / 1000.0, tz=timezone.utc),
+        )
+        if n_bars > 0
+        else []
+    )
     prev_ts_ms: int | None = None
     for i in range(n_bars):
         row = sim_df.iloc[i]
@@ -538,12 +552,20 @@ def simulate_oos_backtest(
             sig = "BUY" if eff_prob >= eff_buy_t else ("SELL" if eff_prob <= eff_sell_t else "HOLD")
 
             if position is None and (sig == "BUY" or (sig == "SELL" and allow_short)):
+                bar_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+                post_macro = (
+                    find_post_macro_event(symbol, bar_dt, events=macro_events)
+                    if macro_events
+                    else None
+                )
                 crew_sel = select_crew_strategy(
                     regime=reg_label,
                     signal=sig,
                     derivatives=bar_deriv,
                     all_trades=list(reversed(trades)),
                     enabled=enable_strategy_crew,
+                    technicals=row_dict,
+                    macro_post_event=post_macro,
                 )
                 if enable_strategy_crew and not crew_sel.allowed:
                     crew_paused_count += 1

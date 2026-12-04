@@ -1188,17 +1188,31 @@ class PaperTradingEngine:
             else:
                 eff_signal = ml_snap.signal
 
+            macro_guard = evaluate_macro_event_guard(
+                symbol=sym,
+                enabled=self.config.enable_macro_calendar_guard,
+                blackout_minutes=self.config.macro_blackout_minutes,
+            )
             crew_sel = select_crew_strategy(
                 regime=ml_snap.regime,
                 signal=eff_signal,
                 derivatives=deriv_snap,
                 all_trades=all_trades_for_crew,
                 enabled=self.config.enable_strategy_crew,
+                technicals=ml_snap.technicals,
+                orderbook=ob_snap,
+                macro_post_event=macro_guard.post_event,
             )
             preview_side = "SHORT" if (eff_signal == "SELL" and self.config.market_type == "futures") else "LONG"
             preview_win_p = (1.0 - eff_prob_up) if preview_side == "SHORT" else eff_prob_up
             safe_atr = max(float(ml_snap.atr or 0.0), live_price * 0.004)
-            stop_dist = max(safe_atr * self.risk_manager.params.atr_sl_mult * crew_sel.sl_mult_factor, live_price * 0.008)
+            stop_dist = max(
+                safe_atr
+                * self.risk_manager.params.atr_sl_mult
+                * crew_sel.sl_mult_factor
+                * macro_guard.sl_tighten_factor,
+                live_price * 0.008,
+            )
             tp_dist = max(safe_atr * self.risk_manager.params.atr_tp_mult * crew_sel.tp_mult_factor, stop_dist * 1.2)
             preview_sl = (live_price + stop_dist) if preview_side == "SHORT" else max(live_price - stop_dist, live_price * 0.5)
             preview_tp = max(live_price - tp_dist, live_price * 0.05) if preview_side == "SHORT" else (live_price + tp_dist)
@@ -1391,11 +1405,6 @@ class PaperTradingEngine:
                     events.append({"symbol": sym, "action": "CREW_PAUSED", "reason": crew_sel.reason})
                     continue
 
-                macro_guard = evaluate_macro_event_guard(
-                    symbol=sym,
-                    enabled=self.config.enable_macro_calendar_guard,
-                    blackout_minutes=self.config.macro_blackout_minutes,
-                )
                 if not macro_guard.allowed:
                     self.funnel_tracker.record_rejection("MACRO_EVENT_BLOCKED")
                     self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, macro_guard.reason)
@@ -1758,12 +1767,20 @@ class PaperTradingEngine:
             if self.config.enable_bayesian_fusion
             else ml_snap.signal
         )
+        macro_guard = evaluate_macro_event_guard(
+            symbol=sym,
+            enabled=self.config.enable_macro_calendar_guard,
+            blackout_minutes=self.config.macro_blackout_minutes,
+        )
         crew_sel = select_crew_strategy(
             regime=ml_snap.regime,
             signal=eff_signal,
             derivatives=deriv_snap,
             all_trades=self.db.get_trades(limit=200),
             enabled=self.config.enable_strategy_crew,
+            technicals=ml_snap.technicals,
+            orderbook=ob_snap,
+            macro_post_event=macro_guard.post_event,
         )
         preview_side = "SHORT" if (eff_signal == "SELL" and self.config.market_type == "futures") else "LONG"
         safe_atr = max(float(ml_snap.atr or 0.0), price * 0.004)

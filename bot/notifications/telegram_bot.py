@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from bot.quant.strategy_crew import CREW_DEFINITIONS
+
 logger = logging.getLogger(__name__)
 
 
@@ -160,7 +162,7 @@ class TelegramCommandBot:
                 f"Status: <code>{state_txt}</code> · Mode: <code>{summary.get('mode')}</code>\n\n"
                 "<b>Perintah Tersedia:</b>\n"
                 "• <code>/status</code> — Ringkasan ekuitas, milestone, WS &amp; risk\n"
-                "• <code>/crew</code> — Status &amp; PnL 4 Strategy Crew v7.3\n"
+                "• <code>/crew</code> — Status &amp; PnL Multi-Strategy Crew\n"
                 "• <code>/funnel</code> — Statistik Decision Funnel &amp; penolakan\n"
                 "• <code>/health</code> — Watchdog 24×7, heartbeat, DB &amp; konektivitas\n"
                 "• <code>/positions</code> — Daftar posisi terbuka + uPnL\n"
@@ -196,7 +198,7 @@ class TelegramCommandBot:
                 f"Equity: <b>${s.get('equity', 0):,.2f}</b> ({mult_txt}) · Cash: ${s.get('cash', 0):,.2f}\n"
                 f"Daily PnL: <code>${s.get('daily_pnl', 0):+,.2f} ({s.get('daily_pnl_pct', 0):+.2f}%)</code>\n"
                 f"Total PnL: <code>${s.get('total_pnl', 0):+,.2f} ({s.get('total_pnl_pct', 0):+.2f}%)</code>\n"
-                f"Open Pos: <code>{s.get('open_positions_count', 0)}</code> · Crew: <code>{active_crew}/{len(crew) or 4} ACTIVE</code>\n"
+                f"Open Pos: <code>{s.get('open_positions_count', 0)}</code> · Crew: <code>{active_crew}/{len(crew) or len(CREW_DEFINITIONS)} ACTIVE</code>\n"
                 f"Market WS: <code>{ws_mkt}</code> · User WS: <code>{user_ws}</code> · WD: <code>{wd_restarts}</code>"
             )
 
@@ -210,9 +212,9 @@ class TelegramCommandBot:
                 pnl = float(c.get("total_pnl", 0.0))
                 hold = ", ".join(c.get("holding_symbols") or []) or "idle"
                 lines.append(
-                    f"• <b>{c['name']}</b> [<code>{c['status']}</code> · {c['sleeve_weight_pct']}%]\n"
+                    f"• <b>{html.escape(str(c['name']))}</b> [<code>{html.escape(str(c['status']))}</code> · {c['sleeve_weight_pct']}%]\n"
                     f"  Trades: <code>{c['trades']}</code> · WR: <code>{c['win_rate_pct']}%</code> · PnL: <code>${pnl:+,.2f}</code>\n"
-                    f"  SL×{c.get('sl_mult_factor', 1.0)} TP×{c.get('tp_mult_factor', 1.0)} · Hold: <code>{hold}</code>"
+                    f"  SL×{c.get('sl_mult_factor', 1.0)} TP×{c.get('tp_mult_factor', 1.0)} · Hold: <code>{html.escape(str(hold))}</code>"
                 )
             return "\n".join(lines)
 

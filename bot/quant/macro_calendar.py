@@ -39,6 +39,7 @@ class MacroGuardResult:
     enabled: bool
     blackout_minutes: int
     active_event: dict[str, Any] | None = None
+    post_event: dict[str, Any] | None = None
     sl_tighten_factor: float = 1.0
     reason: str = "OK"
     upcoming_events: list[dict[str, Any]] = field(default_factory=list)
@@ -49,6 +50,7 @@ class MacroGuardResult:
             "enabled": self.enabled,
             "blackout_minutes": self.blackout_minutes,
             "active_event": self.active_event,
+            "post_event": self.post_event,
             "sl_tighten_factor": round(self.sl_tighten_factor, 2),
             "reason": self.reason,
             "upcoming_events": list(self.upcoming_events),
@@ -144,6 +146,63 @@ def _parse_custom_events(raw_events: list[dict[str, Any]] | None) -> list[MacroE
     return parsed
 
 
+def generate_macro_events_for_range(
+    start_utc: datetime,
+    end_utc: datetime,
+) -> list[MacroEvent]:
+    """Generate recurring high-impact macro windows spanning [start_utc, end_utc] once."""
+    s = start_utc.astimezone(timezone.utc)
+    e = end_utc.astimezone(timezone.utc)
+    if e < s:
+        s, e = e, s
+    months_span = max(1, (e.year - s.year) * 12 + (e.month - s.month) + 1)
+    return generate_recurring_macro_events(ref_utc=s, months_ahead=months_span)
+
+
+def _event_applies_to_spec(ev: MacroEvent, spec: Any | None) -> bool:
+    if spec is None:
+        return True
+    if ev.region == "ID":
+        return spec.quote_currency == "IDR" or spec.market_hours_profile == "IDX"
+    return spec.asset_class in ev.asset_classes
+
+
+def find_post_macro_event(
+    symbol: str | None = None,
+    now_utc: datetime | None = None,
+    *,
+    blackout_minutes: int = 30,
+    post_window_minutes: int = 180,
+    events: list[MacroEvent] | None = None,
+) -> dict[str, Any] | None:
+    """Return event metadata if ``now_utc`` sits in the post-release drift window after blackout."""
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    bm = max(5, min(180, int(blackout_minutes or 30)))
+    pw = max(bm + 30, int(post_window_minutes or 180))
+    spec = resolve_instrument(symbol) if symbol else None
+    all_ev = events if events is not None else generate_recurring_macro_events(now, months_ahead=1)
+
+    latest_post: MacroEvent | None = None
+    latest_since = 0.0
+    for ev in all_ev:
+        if not _event_applies_to_spec(ev, spec):
+            continue
+        diff_min = (ev.timestamp_utc - now).total_seconds() / 60.0
+        # Inside blackout means hold off rather than tagging as post-event drift
+        if -bm <= diff_min <= bm:
+            return None
+        since_min = -diff_min
+        if bm < since_min <= pw:
+            if latest_post is None or since_min < latest_since:
+                latest_post = ev
+                latest_since = since_min
+    if latest_post is None:
+        return None
+    out = latest_post.to_dict(now)
+    out["minutes_since"] = round(latest_since, 1)
+    return out
+
+
 def evaluate_macro_event_guard(
     symbol: str | None = None,
     now_utc: datetime | None = None,
@@ -159,25 +218,23 @@ def evaluate_macro_event_guard(
     all_events = generate_recurring_macro_events(now, months_ahead=2) + _parse_custom_events(custom_events)
     all_events.sort(key=lambda e: e.timestamp_utc)
 
-    def _applies(ev: MacroEvent) -> bool:
-        if spec is None:
-            return True
-        if ev.region == "ID":
-            return spec.quote_currency == "IDR" or spec.market_hours_profile == "IDX"
-        return spec.asset_class in ev.asset_classes
-
     horizon_end = now + timedelta(days=35)
     upcoming = [
         ev.to_dict(now)
         for ev in all_events
-        if _applies(ev) and (ev.timestamp_utc >= now - timedelta(minutes=bm)) and (ev.timestamp_utc <= horizon_end)
+        if _event_applies_to_spec(ev, spec)
+        and (ev.timestamp_utc >= now - timedelta(minutes=bm))
+        and (ev.timestamp_utc <= horizon_end)
     ][:6]
+
+    post_ev = find_post_macro_event(symbol, now, blackout_minutes=bm, events=all_events)
 
     if not enabled:
         return MacroGuardResult(
             allowed=True,
             enabled=False,
             blackout_minutes=bm,
+            post_event=post_ev,
             reason="Macro Calendar Guard nonaktif.",
             upcoming_events=upcoming,
         )
@@ -185,7 +242,7 @@ def evaluate_macro_event_guard(
     active_ev: MacroEvent | None = None
     approaching_ev: MacroEvent | None = None
     for ev in all_events:
-        if not _applies(ev):
+        if not _event_applies_to_spec(ev, spec):
             continue
         diff_min = (ev.timestamp_utc - now).total_seconds() / 60.0
         if -bm <= diff_min <= bm:
@@ -203,6 +260,7 @@ def evaluate_macro_event_guard(
             enabled=True,
             blackout_minutes=bm,
             active_event=ev_dict,
+            post_event=None,
             sl_tighten_factor=0.80,
             reason=f"Macro Blackout aktif: {active_ev.name} ({timing}, jendela ±{bm}m).",
             upcoming_events=upcoming,
@@ -215,6 +273,7 @@ def evaluate_macro_event_guard(
             enabled=True,
             blackout_minutes=bm,
             active_event=ev_dict,
+            post_event=post_ev,
             sl_tighten_factor=0.85,
             reason=f"Mendekati {approaching_ev.name} ({ev_dict['minutes_until']:.0f}m lagi) — SL diketatkan.",
             upcoming_events=upcoming,
@@ -224,6 +283,7 @@ def evaluate_macro_event_guard(
         allowed=True,
         enabled=True,
         blackout_minutes=bm,
+        post_event=post_ev,
         reason="Tidak ada jadwal rilis makro berisiko tinggi saat ini.",
         upcoming_events=upcoming,
     )

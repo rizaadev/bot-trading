@@ -249,7 +249,7 @@ def test_strategy_crew_selection_auto_throttle_and_db_attribution(tmp_path):
     strat_labels = {row["label"] for row in ta["by_strategy"]}
     assert {"TREND_RIDER", "DIP_HUNTER"}.issubset(strat_labels)
     overview = build_crew_overview(db.get_trades(limit=50), [], {}, enabled=True)
-    assert len(overview) == 4
+    assert len(overview) == 9
 
 
 def test_telemetry_funnel_correlation_and_milestones():
@@ -317,7 +317,7 @@ def test_api_v73_orderbook_telemetry_settings_and_ui(tmp_path):
         qt = qt_res.json()
         assert "funnel" in qt
         assert "pipeline_status" in qt
-        assert "strategy_crew" in qt and len(qt["strategy_crew"]) == 4
+        assert "strategy_crew" in qt and len(qt["strategy_crew"]) == 9
         assert "correlation_matrix" in qt and qt["correlation_matrix"]["available"] is True
         assert "equity_milestones" in qt
 
@@ -1146,6 +1146,104 @@ def test_binance_futures_testnet_uses_enable_demo_trading():
     api_urls = str(client.urls.get("api", "")).lower()
     assert "demo-fapi.binance.com" in api_urls
     assert getattr(client, "enableDemoTrading", False) or "demo-fapi" in api_urls
+
+
+def test_section_a_five_new_crew_strategies_and_post_macro(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from bot.quant import CREW_DEFINITIONS, evaluate_macro_event_guard, get_crew_sl_tp_factors
+    from bot.quant.macro_calendar import find_post_macro_event, generate_recurring_macro_events
+
+    # 0. Sleeve weights across all 9 strategies must sum cleanly to 1.00
+    assert len(CREW_DEFINITIONS) == 9
+    assert sum(m["sleeve_weight"] for m in CREW_DEFINITIONS.values()) == pytest.approx(1.0, abs=1e-6)
+
+    # 1. COMPRESSION_BREAKOUT: tight BB + quiet realized vol + volume/OI buildup in SIDEWAYS
+    c_comp = select_crew_strategy(
+        regime="SIDEWAYS",
+        signal="BUY",
+        derivatives={"funding_rate": 0.0001, "oi_change_24h": 0.025, "fear_greed_index": 50.0},
+        technicals={"bb_width": 0.021, "vol_regime_ratio": 0.68, "vol_zscore_20": 0.9},
+        enabled=True,
+    )
+    assert c_comp.strategy_id == "COMPRESSION_BREAKOUT"
+    assert c_comp.tp_mult_factor == pytest.approx(1.50)
+
+    # 2. MTF_CONFLUENCE: TRENDING_UP with 4x + 16x alignment + high efficiency ratio
+    c_mtf = select_crew_strategy(
+        regime="TRENDING_UP",
+        signal="BUY",
+        technicals={
+            "bb_width": 0.055,
+            "vol_regime_ratio": 1.05,
+            "mtf_4x_ema_trend": 0.008,
+            "mtf_16x_ema_trend": 0.012,
+            "efficiency_ratio_14": 0.56,
+        },
+        enabled=True,
+    )
+    assert c_mtf.strategy_id == "MTF_CONFLUENCE"
+    assert c_mtf.size_multiplier > 1.0
+
+    # Also verifies summarize_latest_technicals alias keys (mtf_trend_bps + efficiency_ratio)
+    c_mtf_short = select_crew_strategy(
+        regime="TRENDING_DOWN",
+        signal="SELL",
+        technicals={
+            "mtf_trend_bps": -75.0,
+            "mtf_16x_ema_trend": -0.010,
+            "efficiency_ratio": 0.48,
+        },
+        enabled=True,
+    )
+    assert c_mtf_short.strategy_id == "MTF_CONFLUENCE"
+
+    # 3. RELATIVE_ALPHA: coin strongly outperforming/lagging BTC
+    c_rel = select_crew_strategy(
+        regime="SIDEWAYS",
+        signal="BUY",
+        technicals={"btc_rel_strength_12": 0.026},
+        enabled=True,
+    )
+    assert c_rel.strategy_id == "RELATIVE_ALPHA"
+
+    # 4. ORDERFLOW_OBI: strong orderbook depth imbalance + tight spread
+    c_obi = select_crew_strategy(
+        regime="SIDEWAYS",
+        signal="SELL",
+        orderbook={"obi": -0.45, "spread_pct": 0.0005},
+        enabled=True,
+    )
+    assert c_obi.strategy_id == "ORDERFLOW_OBI"
+    assert get_crew_sl_tp_factors("ORDERFLOW_OBI")["sl_mult_factor"] == pytest.approx(0.80)
+
+    # 5. POST_MACRO_DRIFT: blackout lifted (75 mins after recurring FOMC/CPI/NFP)
+    events = generate_recurring_macro_events(datetime(2026, 12, 5, tzinfo=timezone.utc), months_ahead=1)
+    us_ev = next(e for e in events if e.region == "US")
+    post_dt = us_ev.timestamp_utc + timedelta(minutes=75)
+    guard_post = evaluate_macro_event_guard("BTC/USDT", now_utc=post_dt, enabled=True, blackout_minutes=30)
+    assert guard_post.allowed is True
+    assert guard_post.post_event is not None and guard_post.post_event["minutes_since"] == pytest.approx(75.0)
+    c_macro = select_crew_strategy(
+        regime="TRENDING_UP",
+        signal="BUY",
+        macro_post_event=guard_post.post_event,
+        enabled=True,
+    )
+    assert c_macro.strategy_id == "POST_MACRO_DRIFT"
+    # Blackout inside +-30m should NOT tag post_event
+    assert find_post_macro_event("BTC/USDT", us_ev.timestamp_utc + timedelta(minutes=10), events=events) is None
+
+    # 6. Auto-pause/throttle still isolates per new strategy_id
+    p_trades = [{"strategy_id": "COMPRESSION_BREAKOUT", "realized_pnl": -10.0} for _ in range(4)]
+    c_paused = select_crew_strategy(
+        regime="SIDEWAYS",
+        signal="BUY",
+        technicals={"bb_width": 0.020, "vol_regime_ratio": 0.65, "vol_zscore_20": 1.1},
+        all_trades=p_trades,
+        enabled=True,
+    )
+    assert c_paused.strategy_id == "COMPRESSION_BREAKOUT"
+    assert c_paused.status == "PAUSED" and c_paused.allowed is False
 
 
 

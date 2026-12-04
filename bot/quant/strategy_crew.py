@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,7 +12,7 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "name": "Trend Rider",
         "role": "Momentum Tren & Pullback",
         "regimes": ["TRENDING_UP", "TRENDING_DOWN"],
-        "sleeve_weight": 0.35,
+        "sleeve_weight": 0.20,
         "base_size_mult": 1.00,
         "sl_mult_factor": 1.05,
         "tp_mult_factor": 1.25,
@@ -23,7 +24,7 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "name": "Dip Hunter",
         "role": "Mean-Reversion & Range Bounce",
         "regimes": ["SIDEWAYS"],
-        "sleeve_weight": 0.25,
+        "sleeve_weight": 0.15,
         "base_size_mult": 0.90,
         "sl_mult_factor": 0.85,
         "tp_mult_factor": 0.78,
@@ -35,7 +36,7 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "name": "Breakout Momentum",
         "role": "Volatilitas Tinggi & Ekspansi Range",
         "regimes": ["HIGH_VOLATILITY"],
-        "sleeve_weight": 0.20,
+        "sleeve_weight": 0.11,
         "base_size_mult": 0.75,
         "sl_mult_factor": 1.25,
         "tp_mult_factor": 1.35,
@@ -47,12 +48,72 @@ CREW_DEFINITIONS: dict[str, dict[str, Any]] = {
         "name": "Deriv Contrarian",
         "role": "Squeeze Funding & Ekstrem Sentimen",
         "regimes": ["FUNDING_EXTREME"],
-        "sleeve_weight": 0.20,
+        "sleeve_weight": 0.11,
         "base_size_mult": 0.85,
         "sl_mult_factor": 0.90,
         "tp_mult_factor": 1.10,
         "tp1_mult_factor": 0.90,
         "trailing_mult_factor": 0.90,
+    },
+    "COMPRESSION_BREAKOUT": {
+        "id": "COMPRESSION_BREAKOUT",
+        "name": "Squeeze Coil",
+        "role": "Kompresi Volatilitas & Pra-Breakout",
+        "regimes": ["SQUEEZE_COIL"],
+        "sleeve_weight": 0.11,
+        "base_size_mult": 0.95,
+        "sl_mult_factor": 0.85,
+        "tp_mult_factor": 1.50,
+        "tp1_mult_factor": 1.10,
+        "trailing_mult_factor": 1.30,
+    },
+    "MTF_CONFLUENCE": {
+        "id": "MTF_CONFLUENCE",
+        "name": "MTF Sniper",
+        "role": "Konfluensi Multi-Timeframe Bersih",
+        "regimes": ["MTF_ALIGNED"],
+        "sleeve_weight": 0.11,
+        "base_size_mult": 1.05,
+        "sl_mult_factor": 1.00,
+        "tp_mult_factor": 1.40,
+        "tp1_mult_factor": 1.15,
+        "trailing_mult_factor": 1.25,
+    },
+    "RELATIVE_ALPHA": {
+        "id": "RELATIVE_ALPHA",
+        "name": "Relative Alpha",
+        "role": "Rotasi Kekuatan Relatif vs BTC",
+        "regimes": ["RS_ROTATION"],
+        "sleeve_weight": 0.08,
+        "base_size_mult": 0.92,
+        "sl_mult_factor": 0.95,
+        "tp_mult_factor": 1.25,
+        "tp1_mult_factor": 1.05,
+        "trailing_mult_factor": 1.10,
+    },
+    "ORDERFLOW_OBI": {
+        "id": "ORDERFLOW_OBI",
+        "name": "Orderflow OBI",
+        "role": "Momentum Imbalance Order Book",
+        "regimes": ["OBI_IMBALANCE"],
+        "sleeve_weight": 0.07,
+        "base_size_mult": 0.85,
+        "sl_mult_factor": 0.80,
+        "tp_mult_factor": 0.95,
+        "tp1_mult_factor": 0.72,
+        "trailing_mult_factor": 0.75,
+    },
+    "POST_MACRO_DRIFT": {
+        "id": "POST_MACRO_DRIFT",
+        "name": "Post-Macro Drift",
+        "role": "Ekspansi Arah Pasca-Rilis Makro",
+        "regimes": ["POST_MACRO"],
+        "sleeve_weight": 0.06,
+        "base_size_mult": 0.78,
+        "sl_mult_factor": 1.20,
+        "tp_mult_factor": 1.45,
+        "tp1_mult_factor": 1.05,
+        "trailing_mult_factor": 1.20,
     },
 }
 
@@ -108,32 +169,110 @@ class CrewSelection:
         }
 
 
+def _num(mapping: dict[str, Any] | None, *keys: str, default: float = 0.0) -> float:
+    """Safely extract first finite numeric value from mapping across candidate keys."""
+    if not mapping:
+        return float(default)
+    for k in keys:
+        raw = mapping.get(k)
+        if raw is None:
+            continue
+        try:
+            v = float(raw)
+            if math.isfinite(v):
+                return v
+        except (TypeError, ValueError):
+            continue
+    return float(default)
+
+
 def map_regime_to_strategy(
     regime: str,
     signal: str,
     derivatives: dict[str, Any] | None = None,
+    technicals: dict[str, Any] | None = None,
+    orderbook: dict[str, Any] | None = None,
+    macro_post_event: dict[str, Any] | bool | None = None,
 ) -> str:
-    """Assign a specialist Crew strategy based on market regime and derivatives setup."""
+    """Assign a specialist Crew strategy based on regime, derivatives, MTF alpha, OBI, & macro drift."""
+    sig = str(signal or "HOLD").upper()
+    reg = str(regime or "SIDEWAYS").upper()
+
+    fr = 0.0
+    oi_chg = 0.0
     if derivatives:
-        fr_raw = derivatives.get("funding_rate")
-        if fr_raw is None and derivatives.get("funding_rate_pct") is not None:
-            fr_raw = float(derivatives["funding_rate_pct"]) / 100.0
-        fng_raw = derivatives.get("fear_greed_index")
-        if fng_raw is None:
-            fng_raw = derivatives.get("fear_greed_value")
-        fr = float(fr_raw or 0.0)
-        fng = float(fng_raw if fng_raw is not None else 50.0)
-        # Derivatives Contrarian fires when signal aligns with a squeeze/capitulation setup
-        if signal == "BUY" and (fr <= -0.0005 or fng <= 22.0):
+        fr = _num(derivatives, "funding_rate", default=math.nan)
+        if not math.isfinite(fr):
+            pct = _num(derivatives, "funding_rate_pct", default=0.0)
+            fr = pct / 100.0
+        oi_chg = _num(derivatives, "oi_change_24h", default=math.nan)
+        if not math.isfinite(oi_chg):
+            oi_chg = _num(derivatives, "oi_change_24h_pct", default=0.0) / 100.0
+        fng = _num(derivatives, "fear_greed_index", "fear_greed_value", default=50.0)
+
+        # 1. Derivatives Contrarian fires on extreme funding or sentiment capitulation/euphoria
+        if sig == "BUY" and (fr <= -0.0005 or fng <= 22.0):
             return "DERIVATIVES_CONTRARIAN"
-        if signal == "SELL" and (fr >= 0.0006 or fng >= 80.0):
+        if sig == "SELL" and (fr >= 0.0006 or fng >= 80.0):
             return "DERIVATIVES_CONTRARIAN"
 
-    reg = str(regime or "SIDEWAYS").upper()
-    if reg in ("TRENDING_UP", "TRENDING_DOWN"):
-        return "TREND_RIDER"
+    # 2. Post-Macro Drift: capture directional drift with wider SL right after blackout lifts
+    if macro_post_event and sig in ("BUY", "SELL"):
+        return "POST_MACRO_DRIFT"
+
+    # 3. Orderflow OBI Imbalance: tight book with heavy depth skew matching signal direction
+    obi = 0.0
+    if orderbook and orderbook.get("obi") is not None:
+        obi = _num(orderbook, "obi", default=0.0)
+        spread = _num(orderbook, "spread_pct", default=0.0)
+        if spread <= 0.0015:
+            if sig == "BUY" and obi >= 0.35:
+                return "ORDERFLOW_OBI"
+            if sig == "SELL" and obi <= -0.35:
+                return "ORDERFLOW_OBI"
+
+    # 4. Volatility Compression Squeeze (tight BB + quiet realized vol + volume/OI/OBI buildup)
+    if technicals and sig in ("BUY", "SELL") and reg != "HIGH_VOLATILITY":
+        bb_width = _num(technicals, "bb_width", default=0.0)
+        vol_ratio = _num(technicals, "vol_regime_ratio", default=1.0)
+        vol_z = _num(technicals, "vol_zscore_20", default=0.0)
+        buildup = (
+            vol_z >= 0.5
+            or abs(oi_chg) >= 0.015
+            or (sig == "BUY" and obi >= 0.15)
+            or (sig == "SELL" and obi <= -0.15)
+        )
+        if 0.0 < bb_width <= 0.032 and vol_ratio <= 0.80 and buildup:
+            return "COMPRESSION_BREAKOUT"
+
+    # 5. High-Volatility Expansion
     if reg == "HIGH_VOLATILITY":
         return "BREAKOUT_MOMENTUM"
+
+    # 6. Multi-Timeframe Confluence (4x + 16x EMAs aligned with clean trend efficiency)
+    if technicals and reg in ("TRENDING_UP", "TRENDING_DOWN"):
+        mtf_4x = _num(technicals, "mtf_4x_ema_trend", default=math.nan)
+        if not math.isfinite(mtf_4x):
+            mtf_4x = _num(technicals, "mtf_trend_bps", default=0.0) / 10000.0
+        mtf_16x = _num(technicals, "mtf_16x_ema_trend", default=0.0)
+        eff_ratio = _num(technicals, "efficiency_ratio_14", "efficiency_ratio", default=0.5)
+        if eff_ratio >= 0.42:
+            if sig == "BUY" and reg == "TRENDING_UP" and mtf_4x > 0.002 and mtf_16x > 0.002:
+                return "MTF_CONFLUENCE"
+            if sig == "SELL" and reg == "TRENDING_DOWN" and mtf_4x < -0.002 and mtf_16x < -0.002:
+                return "MTF_CONFLUENCE"
+
+    # 7. Cross-Asset Relative Alpha vs BTC
+    if technicals and sig in ("BUY", "SELL"):
+        btc_rs = _num(technicals, "btc_rel_strength_12", default=0.0)
+        if sig == "BUY" and btc_rs >= 0.015:
+            return "RELATIVE_ALPHA"
+        if sig == "SELL" and btc_rs <= -0.015:
+            return "RELATIVE_ALPHA"
+
+    # 8. Standard Trending / 9. Mean-Reversion Fallback
+    if reg in ("TRENDING_UP", "TRENDING_DOWN"):
+        return "TREND_RIDER"
     return "DIP_HUNTER"
 
 
@@ -172,9 +311,19 @@ def select_crew_strategy(
     derivatives: dict[str, Any] | None = None,
     all_trades: list[dict[str, Any]] | None = None,
     enabled: bool = True,
+    technicals: dict[str, Any] | None = None,
+    orderbook: dict[str, Any] | None = None,
+    macro_post_event: dict[str, Any] | bool | None = None,
 ) -> CrewSelection:
     """Select active crew strategy and compute auto-throttled size multiplier."""
-    strat_id = map_regime_to_strategy(regime, signal, derivatives)
+    strat_id = map_regime_to_strategy(
+        regime,
+        signal,
+        derivatives,
+        technicals=technicals,
+        orderbook=orderbook,
+        macro_post_event=macro_post_event,
+    )
     meta = CREW_DEFINITIONS[strat_id]
 
     if not enabled:

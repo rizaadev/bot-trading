@@ -334,13 +334,27 @@ def summarize_latest_technicals(featured_df: pd.DataFrame) -> dict[str, float]:
         "atr_pct": round(float(row["atr_pct"]) * 100.0, 3),
         "macd_hist_bps": round(float(row["macd_hist_norm"]) * 10000.0, 2),
         "bb_pct_b": round(float(row["bb_pct_b"]), 3),
+        "bb_width": round(float(row.get("bb_width", 0.04)) if pd.notna(row.get("bb_width")) else 0.04, 5),
         "ret_24h_pct": round(float(row["ret_24"]) * 100.0 if pd.notna(row["ret_24"]) else 0.0, 2),
         "vol_zscore_20": round(
             float(row["vol_zscore_20"]) if pd.notna(row["vol_zscore_20"]) else 0.0, 2
+        ),
+        "vol_regime_ratio": round(
+            float(row.get("vol_regime_ratio", 1.0)) if pd.notna(row.get("vol_regime_ratio")) else 1.0, 3
         ),
         "funding_rate_bps": round(float(row.get("funding_rate_bps", 0.0)), 2),
         "oi_change_6_pct": round(float(row.get("oi_change_6", 0.0)) * 100.0, 2),
         "fear_greed": round(float(row.get("fng_norm", 0.5)) * 100.0, 1),
         "efficiency_ratio": round(float(row.get("efficiency_ratio_14", 0.5)), 3),
+        "efficiency_ratio_14": round(float(row.get("efficiency_ratio_14", 0.5)), 3),
         "mtf_trend_bps": round(float(row.get("mtf_4x_ema_trend", 0.0)) * 10000.0, 2),
+        "mtf_4x_ema_trend": round(
+            float(row.get("mtf_4x_ema_trend", 0.0)) if pd.notna(row.get("mtf_4x_ema_trend")) else 0.0, 6
+        ),
+        "mtf_16x_ema_trend": round(
+            float(row.get("mtf_16x_ema_trend", 0.0)) if pd.notna(row.get("mtf_16x_ema_trend")) else 0.0, 6
+        ),
+        "btc_rel_strength_12": round(
+            float(row.get("btc_rel_strength_12", 0.0)) if pd.notna(row.get("btc_rel_strength_12")) else 0.0, 5
+        ),
     }
