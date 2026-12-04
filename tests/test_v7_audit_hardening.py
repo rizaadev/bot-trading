@@ -382,9 +382,12 @@ def test_api_v7_static_assets_no_resize_observer_on_canvas(tmp_path: Path):
         assert h["version"] == "7.1"
         html = client.get("/").text
         assert "Octaviq Quant Terminal" in html
-        assert "/static/sentinel.js?v=7.1" in html
-        assert "/static/app.js?v=7.1" in html
-        assert "/static/styles.css?v=7.1" in html
+        assert "btnThemeToggle" in html
+        assert 'id="tab-portfolio"' in html
+        assert 'id="tab-intelligence"' in html
+        assert "/static/sentinel.js?v=7.2" in html
+        assert "/static/app.js?v=7.2" in html
+        assert "/static/styles.css?v=7.2" in html
 
     sentinel_src = Path("web/static/sentinel.js").read_text(encoding="utf-8")
     assert "ResizeObserver" not in sentinel_src

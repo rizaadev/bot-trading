@@ -14,16 +14,34 @@ const ICON = {
   alert: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polygon points="12 3 22 20 2 20 12 3"/><line x1="12" y1="10" x2="12" y2="14"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
 };
 
-const PALETTE = {
-  pane: "#0D0E12",
-  grid: "#161820",
-  hairline: "#1C1E24",
-  inkMuted: "#6A7080",
-  accent: "#E5A93C",
-  pos: "#16C784",
-  neg: "#EA4359",
-  tech: "#5B9BF8",
+const THEME_PALETTES = {
+  dark: {
+    pane: "#121723",
+    grid: "#1A2234",
+    hairline: "#253047",
+    inkMuted: "#7C8BA1",
+    crossLine: "#364563",
+    crossBg: "#20293D",
+    accent: "#E5A93C",
+    pos: "#16C784",
+    neg: "#EA4359",
+    tech: "#5B9BF8",
+  },
+  light: {
+    pane: "#FFFFFF",
+    grid: "#EEF2F7",
+    hairline: "#CBD5E1",
+    inkMuted: "#64748B",
+    crossLine: "#94A3B8",
+    crossBg: "#334155",
+    accent: "#B45309",
+    pos: "#059669",
+    neg: "#DC2626",
+    tech: "#2563EB",
+  },
 };
+
+const PALETTE = { ...THEME_PALETTES.dark };
 
 const state = {
   summary: null,
@@ -295,10 +313,70 @@ function chartBaseOptions(height) {
     timeScale: { borderColor: PALETTE.hairline, timeVisible: true, secondsVisible: false },
     crosshair: {
       mode: LightweightCharts.CrosshairMode.Normal,
-      vertLine: { color: "#2C303A", labelBackgroundColor: "#191C24" },
-      horzLine: { color: "#2C303A", labelBackgroundColor: "#191C24" },
+      vertLine: { color: PALETTE.crossLine, labelBackgroundColor: PALETTE.crossBg },
+      horzLine: { color: PALETTE.crossLine, labelBackgroundColor: PALETTE.crossBg },
     },
   };
+}
+
+function applyThemeToCharts() {
+  const shared = {
+    layout: {
+      background: { color: PALETTE.pane },
+      textColor: PALETTE.inkMuted,
+    },
+    grid: {
+      vertLines: { color: PALETTE.grid },
+      horzLines: { color: PALETTE.grid },
+    },
+    rightPriceScale: { borderColor: PALETTE.hairline },
+    timeScale: { borderColor: PALETTE.hairline },
+    crosshair: {
+      vertLine: { color: PALETTE.crossLine, labelBackgroundColor: PALETTE.crossBg },
+      horzLine: { color: PALETTE.crossLine, labelBackgroundColor: PALETTE.crossBg },
+    },
+  };
+  for (const ch of [state.charts.main, state.charts.paperEq, state.charts.backtest, state.charts.portfolio]) {
+    if (ch) ch.applyOptions(shared);
+  }
+  if (state.charts.candleSeries) {
+    state.charts.candleSeries.applyOptions({
+      upColor: PALETTE.pos,
+      downColor: PALETTE.neg,
+      wickUpColor: PALETTE.pos,
+      wickDownColor: PALETTE.neg,
+    });
+  }
+  if (state.charts.ema21Series) state.charts.ema21Series.applyOptions({ color: PALETTE.tech });
+  if (state.charts.ema50Series) state.charts.ema50Series.applyOptions({ color: PALETTE.accent });
+  if (state.charts.paperEqSeries) {
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    state.charts.paperEqSeries.applyOptions({
+      lineColor: PALETTE.pos,
+      topColor: isLight ? "rgba(5, 150, 105, 0.18)" : "rgba(22, 199, 132, 0.18)",
+      bottomColor: "rgba(5, 150, 105, 0.00)",
+    });
+  }
+  if (state.charts.btEqSeries) state.charts.btEqSeries.applyOptions({ color: PALETTE.pos });
+  if (state.charts.btBenchSeries) state.charts.btBenchSeries.applyOptions({ color: PALETTE.inkMuted });
+  if (state.charts.pfEqSeries) state.charts.pfEqSeries.applyOptions({ color: PALETTE.pos });
+  if (state.charts.pfBenchSeries) state.charts.pfBenchSeries.applyOptions({ color: PALETTE.inkMuted });
+}
+
+function applyTheme(theme, persist = true) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  Object.assign(PALETTE, THEME_PALETTES[next]);
+  if (persist) {
+    try {
+      localStorage.setItem("octaviq_theme", next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  if ($("themeToggleIcon")) $("themeToggleIcon").textContent = next === "light" ? "☾" : "☀";
+  if ($("themeToggleLabel")) $("themeToggleLabel").textContent = next === "light" ? "Mode Gelap" : "Mode Terang";
+  applyThemeToCharts();
 }
 
 function initCharts() {
@@ -308,7 +386,7 @@ function initCharts() {
   }
 
   const mainEl = $("mainChart");
-  const mainChart = LightweightCharts.createChart(mainEl, chartBaseOptions(416));
+  const mainChart = LightweightCharts.createChart(mainEl, chartBaseOptions(450));
   state.charts.main = mainChart;
   state.charts.candleSeries = mainChart.addCandlestickSeries({
     upColor: PALETTE.pos,
@@ -340,7 +418,7 @@ function initCharts() {
   });
 
   const eqEl = $("paperEquityChart");
-  const paperEq = LightweightCharts.createChart(eqEl, chartBaseOptions(158));
+  const paperEq = LightweightCharts.createChart(eqEl, chartBaseOptions(370));
   state.charts.paperEq = paperEq;
   state.charts.paperEqSeries = paperEq.addAreaSeries({
     lineColor: PALETTE.pos,
@@ -694,6 +772,12 @@ function renderSummary(s) {
   updateSentinelClock();
 
   $("openPosCount").textContent = `${s.open_positions_count} OPEN`;
+  const navPill = $("navPosPill");
+  if (navPill) {
+    const cnt = Number(s.open_positions_count || 0);
+    navPill.textContent = String(cnt);
+    navPill.classList.toggle("hidden", cnt <= 0);
+  }
   const posBody = $("positionsBody");
   if (!s.positions || s.positions.length === 0) {
     posBody.innerHTML = `<tr><td colspan="8" class="empty-cell">Belum ada posisi terbuka. Klik <strong>Run Cycle</strong> untuk memindai pasar.</td></tr>`;
@@ -1207,13 +1291,6 @@ function populateSettingsForm(cfg) {
   if ($("setOpenAiModel")) $("setOpenAiModel").value = cfg.openai_model || "gpt-4o-mini";
   if ($("setOpenAiBaseUrl")) $("setOpenAiBaseUrl").value = cfg.openai_base_url || "https://api.openai.com/v1";
 
-  if (
-    $("backupAiDetails") &&
-    (cfg.groq_configured || cfg.openrouter_configured || cfg.deepseek_configured || cfg.anthropic_configured || cfg.openai_configured)
-  ) {
-    $("backupAiDetails").open = true;
-  }
-
   if ($("setLabelingMode")) $("setLabelingMode").value = cfg.labeling_mode || "triple_barrier";
   if ($("setAlphaFeatures")) $("setAlphaFeatures").checked = Boolean(cfg.enable_alpha_features ?? true);
   if ($("setProbCalib")) $("setProbCalib").checked = Boolean(cfg.enable_prob_calibration ?? true);
@@ -1585,10 +1662,14 @@ async function switchTab(tab) {
 
   setTimeout(() => {
     resizeCharts();
+    if (tab === "portfolio" && state.charts.paperEq) {
+      state.charts.paperEq.timeScale().fitContent();
+    }
     if (state.sentinel && state.sentinel.roamEnabled) {
       state.sentinel._collectWaypoints();
     }
   }, 60);
+  if (tab === "intelligence") await Promise.all([loadNews(), loadAllLiveData(false)]);
   if (tab === "analytics") await loadAnalytics();
   if (tab === "models") await loadModelsAndDrift();
   if (tab === "settings") {
@@ -1915,7 +1996,21 @@ function bindEvents() {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  const tabKeys = { "1": "live", "2": "backtest", "3": "analytics", "4": "models", "5": "settings" };
+  $("btnThemeToggle")?.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    const next = cur === "light" ? "dark" : "light";
+    applyTheme(next, true);
+  });
+
+  const tabKeys = {
+    "1": "live",
+    "2": "portfolio",
+    "3": "intelligence",
+    "4": "backtest",
+    "5": "analytics",
+    "6": "models",
+    "7": "settings",
+  };
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (!$("authGate")?.classList.contains("hidden")) return;
@@ -1954,16 +2049,26 @@ function bindEvents() {
 
   document.querySelectorAll(".subtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".subtab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.remove("active"));
+      const scope = btn.closest(".tab-panel") || document;
+      scope.querySelectorAll(".subtab-btn").forEach((b) => b.classList.remove("active"));
+      scope.querySelectorAll(".subtab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
-      $(`subtab-${btn.dataset.subtab}`).classList.add("active");
+      const targetPanel = $(`subtab-${btn.dataset.subtab}`);
+      if (targetPanel) targetPanel.classList.add("active");
+
+      if (scope.id === "tab-settings" && $("cfgOpsExtraCards")) {
+        $("cfgOpsExtraCards").classList.toggle("hidden", btn.dataset.subtab !== "cfg-ops");
+      }
+
       setTimeout(() => {
-    resizeCharts();
-    if (state.sentinel && state.sentinel.roamEnabled) {
-      state.sentinel._collectWaypoints();
-    }
-  }, 60);
+        resizeCharts();
+        if (btn.dataset.subtab === "pos-equity" && state.charts.paperEq) {
+          state.charts.paperEq.timeScale().fitContent();
+        }
+        if (state.sentinel && state.sentinel.roamEnabled) {
+          state.sentinel._collectWaypoints();
+        }
+      }, 60);
     });
   });
 
@@ -2038,15 +2143,14 @@ function bindEvents() {
     }
   });
 
-  $("btnAskGemini").addEventListener("click", async () => {
-    const btn = $("btnAskGemini");
+  async function runManualAiValidation(btn) {
     const sym = $("chartSymbol").value;
     if (state.sentinel) {
       state.sentinel.triggerActivity("AI_VALIDATING", { symbol: sym });
       syncSentinelBadge("AI_VALIDATING");
     }
     try {
-      await withButtonLoading(btn, `${ICON.crosshair}<span>Analyzing...</span>`, async () => {
+      await withButtonLoading(btn, `${ICON.crosshair}<span>Menganalisis...</span>`, async () => {
         const res = await apiFetch("/api/ai/analyze", {
           method: "POST",
           body: JSON.stringify({ symbol: sym }),
@@ -2057,7 +2161,10 @@ function bindEvents() {
     } catch (err) {
       toast(`Analisis AI gagal: ${err.message}`, "err");
     }
-  });
+  }
+
+  $("btnAskGemini")?.addEventListener("click", () => runManualAiValidation($("btnAskGemini")));
+  $("btnAskGeminiIntel")?.addEventListener("click", () => runManualAiValidation($("btnAskGeminiIntel")));
 
   $("chartSymbol").addEventListener("change", () => {
     loadMarketChart();
@@ -2802,13 +2909,17 @@ async function startAuthenticatedApp() {
   if (!appHydrated) {
     appHydrated = true;
     const urlTab = new URLSearchParams(location.search).get("tab");
-    if (urlTab && ["live", "backtest", "analytics", "models", "settings"].includes(urlTab)) {
+    if (
+      urlTab &&
+      ["live", "portfolio", "intelligence", "backtest", "analytics", "models", "settings"].includes(urlTab)
+    ) {
       await switchTab(urlTab);
     }
   }
 }
 
 async function boot() {
+  applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
   bindEvents();
   try {
     const me = await apiFetch("/api/auth/me");

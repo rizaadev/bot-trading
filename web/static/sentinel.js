@@ -518,35 +518,23 @@
         return r.width <= 0 || r.height <= 0;
       };
 
-      // Priority 1: Clean dark negative-space chart inset corners (zero overlap with KPI figures or bars)
+      // Priority 1: Clean negative-space chart inset corners (well below chart-bar controls)
       const mainChart = document.querySelector("#mainChart");
       if (!isHiddenOrZero(mainChart)) {
         const r = mainChart.getBoundingClientRect();
-        safeAdd(r.right - 135, r.top + 68, this.telemetryContext.symbol || "CHART");
-        safeAdd(r.left + 92, r.top + 68, "EMA GRID");
-      }
-
-      // Vertical seam between chart deck and live intelligence rail
-      const liveRail = document.querySelector(".live-rail");
-      if (!isHiddenOrZero(liveRail)) {
-        const r = liveRail.getBoundingClientRect();
-        safeAdd(r.left - 4, Math.min(h - 90, r.top + 250), "AI RAIL");
-      }
-
-      // Sidebar watchlist right seam
-      document.querySelectorAll("#sidebarWatchlist .watch-row").forEach((row) => {
-        if (isHiddenOrZero(row)) return;
-        const r = row.getBoundingClientRect();
-        const sym = row.dataset.watchSym || row.dataset.symbol || "PAIR";
-        safeAdd(r.right + 14, r.top + r.height * 0.5, sym);
-      });
-
-      // Fallback perimeter ring for Settings / Optimizer / Models tabs
-      if (pts.length < 3) {
-        safeAdd(w - 135, 178, "PERIMETER NE");
-        safeAdd(w - 86, h * 0.56, "PERIMETER E");
-        safeAdd(w - 140, h - 78, "PERIMETER SE");
-        safeAdd(286, h - 76, "PERIMETER SW");
+        safeAdd(r.right - 165, r.top + 108, this.telemetryContext.symbol || "CHART");
+        safeAdd(r.left + 110, r.top + 108, "EMA GRID");
+        document.querySelectorAll("#sidebarWatchlist .watch-row").forEach((row) => {
+          if (isHiddenOrZero(row)) return;
+          const rw = row.getBoundingClientRect();
+          const sym = row.dataset.watchSym || row.dataset.symbol || "PAIR";
+          safeAdd(rw.right + 14, rw.top + rw.height * 0.5, sym);
+        });
+      } else {
+        // Non-chart workspaces (Settings / Portfolio / Models): patrol right-hand margin without crossing form text
+        safeAdd(w - 92, 210, "GUARD NE");
+        safeAdd(w - 92, h * 0.52, "GUARD E");
+        safeAdd(w - 92, h - 92, "GUARD SE");
       }
 
       this.waypoints = pts;
@@ -1278,16 +1266,17 @@
       ctx.lineTo(flipLeft ? bx + tw : bx, by + boxH * 0.5);
       ctx.stroke();
 
-      ctx.fillStyle = "rgba(8, 9, 11, 0.90)";
+      const isLight = document.documentElement.getAttribute("data-theme") === "light";
+      ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.95)" : "rgba(8, 9, 11, 0.92)";
       ctx.fillRect(bx, by, tw, boxH);
-      ctx.strokeStyle = hexToRgba(accent, 0.65);
+      ctx.strokeStyle = hexToRgba(accent, isLight ? 0.55 : 0.65);
       ctx.lineWidth = 1;
       ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, boxH - 1);
 
       ctx.fillStyle = accent;
       ctx.fillRect(bx + 0.5, by + 0.5, 2.5, boxH - 1);
 
-      ctx.fillStyle = TOKENS.ink;
+      ctx.fillStyle = isLight ? "#0F172A" : TOKENS.ink;
       ctx.textBaseline = "middle";
       ctx.fillText(tagText, bx + padX + 1.5, by + boxH / 2 + 0.5);
       ctx.restore();
