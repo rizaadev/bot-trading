@@ -71,6 +71,7 @@ def configure_production_logging(logs_dir: Path, json_format: bool = False, leve
 
     # Silence noisy INFO HTTP client URL logs that may include bot token query/paths
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     # Avoid duplicating handlers on reload/tests & keep formatters consistent

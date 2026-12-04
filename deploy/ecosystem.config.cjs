@@ -10,7 +10,7 @@ module.exports = {
       watch: false,
       max_restarts: 20,
       restart_delay: 5000,
-      max_memory_restart: "450M",
+      max_memory_restart: "650M",
       env: {
         BOT_HOST: "127.0.0.1",
         BOT_PORT: "8100",
