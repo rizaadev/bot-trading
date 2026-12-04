@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=7.3" />
+  <link rel="stylesheet" href="/static/styles.css?v=7.4" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -1528,8 +1528,8 @@
                   </div>
                   <div class="two-col">
                     <label>
-                      <span>DAFTAR WATCHLIST KOIN (PISAHKAN KOMA)</span>
-                      <input id="setWatchlist" type="text" class="text-input mono" value="BTC/USDT,ETH/USDT,SOL/USDT" />
+                      <span>WATCHLIST INSTRUMEN MULTI-ASET (PISAHKAN KOMA)</span>
+                      <input id="setWatchlist" type="text" class="text-input mono" value="BTC/USDT,ETH/USDT,SOL/USDT" placeholder="Contoh: BTC/USDT,PAXG/USDT,NVDA,SPY,EUR/USD,XAU/USD,BBCA.JK" />
                     </label>
                     <label>
                       <span>TIMEFRAME UTAMA STRATEGI</span>
@@ -1540,6 +1540,18 @@
                       </select>
                     </label>
                   </div>
+                  <div class="preset-strip" id="watchlistPresetStrip">
+                    <span class="preset-label mono">PRESET INSTRUMEN:</span>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="BTC/USDT,ETH/USDT,SOL/USDT">Crypto Core</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="BTC/USDT,ETH/USDT,SOL/USDT,PAXG/USDT,BNB/USDT">Crypto + Emas (PAXG)</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="NVDA,AAPL,MSFT,SPY,QQQ">Saham AS &amp; ETF</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="EUR/USD,GBP/USD,USD/JPY,XAU/USD,WTI/USD">Forex &amp; Emas/Oil</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="BBCA.JK,BBRI.JK,BMRI.JK,TLKM.JK">Saham IDX (BEI)</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="BTC/USDT,PAXG/USDT,SPY,NVDA,XAU/USD,EUR/USD">All-Weather Mix</button>
+                  </div>
+                  <p class="field-hint">
+                    Mendukung Kripto CCXT (<code>BTC/USDT</code>, <code>PAXG/USDT</code>), Saham AS/ETF (<code>NVDA</code>, <code>AAPL</code>, <code>SPY</code>), Forex (<code>EUR/USD</code>, <code>USD/JPY</code>), Komoditas (<code>XAU/USD</code>, <code>WTI/USD</code>), dan Saham IDX (<code>BBCA.JK</code>). Aset non-kripto dijalankan aman pada ledger <code>PAPER_LOCAL</code>.
+                  </p>
                   <div class="two-col">
                     <label>
                       <span>AMBANG PROBABILITAS BELI / LONG (0.50–0.90)</span>
@@ -1929,7 +1941,7 @@
 
   <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/static/sentinel.js?v=7.3"></script>
-  <script src="/static/app.js?v=7.3"></script>
+  <script src="/static/sentinel.js?v=7.4"></script>
+  <script src="/static/app.js?v=7.4"></script>
 </body>
 </html>

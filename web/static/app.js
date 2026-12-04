@@ -97,11 +97,36 @@ function fmtCompactUsd(v) {
   return fmtUsd(num);
 }
 
-function fmtPrice(v) {
+function fmtPrice(v, quoteCurrency = "USD") {
   const num = Number(v || 0);
+  const cur = String(quoteCurrency || "USD").toUpperCase();
+  if (cur === "IDR") return `Rp ${Math.round(num).toLocaleString("id-ID")}`;
+  if (cur === "JPY") return `¥${num.toFixed(3)}`;
   if (num >= 1000) return `$${num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   if (num >= 1) return `$${num.toFixed(4)}`;
   return `$${num.toFixed(6)}`;
+}
+
+function inferInstrumentBadge(sym, scan = null) {
+  if (scan?.badge) return scan.badge;
+  const s = String(sym || "").toUpperCase();
+  if (s.startsWith("PAXG") || s.startsWith("XAUT") || s.startsWith("XAU") || s.startsWith("XAG") || s.startsWith("WTI") || s.endsWith("=F")) return "CMDTY";
+  if (s.includes("/")) {
+    const base = s.split("/")[0];
+    const quote = s.split("/")[1];
+    if (["EUR", "GBP", "USD", "JPY", "AUD", "NZD", "CAD", "CHF", "IDR"].includes(base) && ["USD", "JPY", "IDR", "EUR", "GBP"].includes(quote)) return "FX";
+    return "CRYPTO";
+  }
+  if (["SPY", "QQQ", "DIA", "IWM", "GLD", "SLV", "TLT", "VOO", "VTI"].includes(s)) return "ETF";
+  return "STOCK";
+}
+
+function inferQuoteCurrency(sym, scan = null) {
+  if (scan?.quote_currency) return scan.quote_currency;
+  const s = String(sym || "").toUpperCase();
+  if (s.endsWith(".JK") || s.endsWith("/IDR")) return "IDR";
+  if (s.endsWith("/JPY") || s.endsWith(".T")) return "JPY";
+  return "USD";
 }
 
 function fmtPct(v) {
@@ -1226,7 +1251,9 @@ function renderSidebarWatchlist(watchlist, scans = []) {
       const q = state.quoteMeta[sym] || {};
       const activeCls = sym === state.selectedSymbol ? "active" : "";
       const priceVal = scan?.price ?? q.price;
-      const priceText = priceVal ? fmtPrice(priceVal) : "SYNCING...";
+      const quoteCur = q.quoteCurrency || inferQuoteCurrency(sym, scan);
+      const badgeText = q.badge || inferInstrumentBadge(sym, scan);
+      const priceText = priceVal ? fmtPrice(priceVal, quoteCur) : "SYNCING...";
       const sig = scan?.signal;
       let rightHtml = "";
       if (sig) {
@@ -1241,7 +1268,10 @@ function renderSidebarWatchlist(watchlist, scans = []) {
       return `
         <button type="button" class="watch-row ${activeCls}" data-watch-sym="${escapeHtml(sym)}">
           <div class="watch-left">
-            <span class="watch-sym mono">${escapeHtml(sym)}</span>
+            <div class="watch-sym-line">
+              <span class="watch-sym mono">${escapeHtml(sym)}</span>
+              <span class="watch-badge mono">${escapeHtml(badgeText)}</span>
+            </div>
             <span class="watch-price mono">${priceText}</span>
           </div>
           <div class="watch-right">${rightHtml}</div>
@@ -1279,7 +1309,12 @@ async function hydrateWatchlistQuotes(watchlist) {
         const close = data.technicals?.close;
         const chg = computeCandleDeltaPct(data.candles);
         if (close) {
-          state.quoteMeta[sym] = { price: close, changePct: chg };
+          state.quoteMeta[sym] = {
+            price: close,
+            changePct: chg,
+            badge: data.instrument?.badge || inferInstrumentBadge(sym),
+            quoteCurrency: data.instrument?.quote_currency || inferQuoteCurrency(sym),
+          };
         }
       } catch {
         // silent background quote hydration failure
@@ -3419,6 +3454,16 @@ function bindEvents() {
 
   $("btnRunScanner")?.addEventListener("click", () => runScannerAction(false));
   $("btnApplyScanner")?.addEventListener("click", () => runScannerAction(true));
+
+  document.querySelectorAll("#watchlistPresetStrip .preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.preset || "";
+      if (preset && $("setWatchlist")) {
+        $("setWatchlist").value = preset;
+        toast(`Preset "${btn.textContent.trim()}" diisi ke Watchlist. Klik Save All Settings untuk menerapkan.`, "info");
+      }
+    });
+  });
 
   $("passwordForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();

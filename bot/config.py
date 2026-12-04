@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from bot.data.instruments import normalize_instrument_symbol
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
 
@@ -211,7 +213,7 @@ class BotConfig(BaseSettings):
 
     @property
     def watchlist_symbols(self) -> list[str]:
-        items = [s.strip().upper() for s in self.watchlist.split(",") if s.strip()]
+        items = [normalize_instrument_symbol(s) for s in self.watchlist.split(",") if s.strip()]
         return items or ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
     @property

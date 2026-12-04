@@ -44,6 +44,7 @@ from bot.config import (
     persist_env_value,
 )
 from bot.data.derivatives import DerivativesDataService
+from bot.data.instruments import INSTRUMENT_PRESETS, normalize_instrument_symbol, resolve_instrument
 from bot.data.market_data import MarketDataService
 from bot.data.news_feed import NewsFeedService
 from bot.database import Database
@@ -122,13 +123,7 @@ class WebSocketManager:
 
 
 def _normalize_symbol(raw: str) -> str:
-    clean = raw.strip().upper()
-    if "/" not in clean:
-        for sep in ("-", "_"):
-            if sep in clean:
-                clean = clean.replace(sep, "/", 1)
-                break
-    return clean
+    return normalize_instrument_symbol(raw)
 
 
 def _apply_persisted_runtime_settings(config: BotConfig, db: Database) -> None:
@@ -511,6 +506,15 @@ def create_app(
     async def get_quant_telemetry(refresh_correlation: bool = Query(default=False)) -> dict[str, Any]:
         return await asyncio.to_thread(engine.get_quant_telemetry, refresh_correlation)
 
+    @app.get("/api/instruments/presets")
+    async def get_instrument_presets() -> dict[str, Any]:
+        return {"presets": INSTRUMENT_PRESETS}
+
+    @app.get("/api/instruments/resolve")
+    async def resolve_instrument_endpoint(symbol: str = Query(default="BTC/USDT")) -> dict[str, Any]:
+        spec = resolve_instrument(symbol)
+        return spec.to_dict()
+
     @app.get("/api/market")
     async def get_market_chart(
         symbol: str = Query(default="BTC/USDT"),
@@ -610,6 +614,7 @@ def create_app(
 
         return {
             "symbol": sym,
+            "instrument": resolve_instrument(sym).to_dict(),
             "timeframe": tf,
             "candles": candles,
             "ema21": ema21,
@@ -824,7 +829,7 @@ def create_app(
             enriched = await asyncio.to_thread(
                 derivatives_service.enrich_ohlcv, raw_df, sym, req.timeframe, use_deriv
             )
-            if cfg.enable_alpha_features and sym != "BTC/USDT":
+            if cfg.enable_alpha_features and resolve_instrument(sym).asset_class == "crypto" and sym != "BTC/USDT":
                 try:
                     btc_raw = await asyncio.to_thread(
                         market_data.fetch_ohlcv, "BTC/USDT", req.timeframe, req.bars, True, False

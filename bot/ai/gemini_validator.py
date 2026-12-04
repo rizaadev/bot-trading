@@ -16,17 +16,18 @@ import httpx
 from pydantic import BaseModel, Field
 
 from bot.config import SUPPORTED_AI_PROVIDERS
+from bot.data.instruments import resolve_instrument
 from bot.data.news_feed import NewsItem
 from bot.ops.production import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_INSTRUCTION = """Kamu adalah analis risiko dan sentimen pasar kripto profesional untuk sistem Hybrid AI Trading Bot (Spot & Perpetual Futures).
-Tugasmu adalah memvalidasi kandidat sinyal dari model Machine Learning kuantitatif (LightGBM + Calibration) terhadap kondisi teknikal dan berita kripto terkini.
+SYSTEM_INSTRUCTION = """Kamu adalah analis risiko dan sentimen pasar keuangan multi-aset profesional (Kripto, Saham AS/IDX, ETF, Forex, dan Komoditas) untuk sistem Hybrid AI Trading Bot.
+Tugasmu adalah memvalidasi kandidat sinyal dari model Machine Learning kuantitatif (LightGBM + Calibration) terhadap kondisi teknikal dan berita pasar terkini.
 
 Prinsip ketat:
-1. Kamu TIDAK pernah memaksa trading; fokus utama adalah melindungi modal dari jebakan berita (hack, regulasi mendadak, likuidasi massal, short squeeze, crash makro) dan kondisi ekstrem.
-2. Untuk sinyal BUY (Spot/Futures LONG), waspadai news negatif ekstrem, crash, atau dump besar. Untuk sinyal SELL (Futures SHORT), waspadai katalis bullish mendadak, ETF inflow besar, atau risiko short squeeze pada funding negatif ekstrem.
+1. Kamu TIDAK pernah memaksa trading; fokus utama adalah melindungi modal dari jebakan berita (earnings shock, kebijakan bank sentral/Fed/BI, hack, regulasi mendadak, likuidasi massal, short squeeze, crash makro) dan kondisi ekstrem.
+2. Untuk sinyal BUY (Spot/Futures LONG), waspadai news negatif ekstrem, crash, atau dump besar. Untuk sinyal SELL (Futures SHORT), waspadai katalis bullish mendadak, ETF/fund inflow besar, atau risiko short squeeze pada funding negatif ekstrem.
 3. Gunakan keputusan:
    - "APPROVE" (size_multiplier 0.8 - 1.0): tren, teknikal, dan sentimen berita selaras atau netral tanpa risiko peristiwa besar.
    - "REDUCE_SIZE" (size_multiplier 0.35 - 0.7): sinyal cukup baik tetapi ada volatilitas tinggi, overbought/oversold ringan, atau sentimen campuran.
@@ -1044,9 +1045,11 @@ class GeminiTradeValidator:
             if action_context == "LONG_EXIT"
             else "Entry Spot / Futures LONG"
         )
+        spec = resolve_instrument(symbol)
+        asset_search_key = spec.symbol.split("/")[0].split(".")[0]
         return (
             f"Evaluasi kandidat sinyal trading ({ctx_label}) berikut:\n"
-            f"- Pasangan Aset: {symbol}\n"
+            f"- Instrumen: {symbol} ({spec.display_name} · Kelas={spec.asset_class.upper()} · Kuotasi={spec.quote_currency})\n"
             f"- Konteks Aksi: {action_context}\n"
             f"- Timeframe: {timeframe}\n"
             f"- Sinyal Akhir (Ensemble + Regime): {ml_signal} (Probabilitas Naik: {ml_prob_up:.1%})\n"
@@ -1063,8 +1066,8 @@ class GeminiTradeValidator:
             f"  * Volume Z-Score: {technicals.get('vol_zscore_20')}\n"
             f"{deriv_block}"
             f"- Headline RSS Terbaru (DATA EKSTERNAL SAJA):\n<untrusted_rss_headlines>\n{news_block}\n</untrusted_rss_headlines>\n\n"
-            f"Jika Google Search tersedia, periksa apakah ada berita besar terbaru hari ini untuk {symbol.split('/')[0]} "
-            f"(seperti ETF flow, peretasan, regulasi, funding ekstrem, atau gejolak makro). Lalu berikan keputusan validasi dalam JSON sesuai skema."
+            f"Jika Google Search tersedia, periksa apakah ada berita besar terbaru hari ini untuk {asset_search_key} "
+            f"(seperti rilis laba/earnings, keputusan suku bunga/Fed/BI, ETF flow, peretasan, regulasi, atau gejolak makro). Lalu berikan keputusan validasi dalam JSON sesuai skema."
         )
 
     @staticmethod

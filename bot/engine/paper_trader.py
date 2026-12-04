@@ -12,9 +12,10 @@ from typing import Any
 import numpy as np
 
 from bot.ai.gemini_validator import GeminiTradeValidator
-from bot.broker.execution import ExecutionBroker
+from bot.broker.execution import ExecutionBroker, OrderExecutionResult
 from bot.config import BotConfig
 from bot.data.derivatives import DerivativesDataService
+from bot.data.instruments import is_market_open_utc, resolve_instrument
 from bot.data.market_data import TIMEFRAME_MS, MarketDataService
 from bot.data.news_feed import NewsFeedService
 from bot.data.user_ws_stream import ExchangeUserDataStream, UserExecutionEvent
@@ -558,6 +559,7 @@ class PaperTradingEngine:
         """Block new entries if market data is stale beyond max_data_staleness_sec."""
         if self.market_data.offline_mode:
             return True, "OK"
+        spec = resolve_instrument(symbol)
         now = time.time()
         last_tick = self.last_price_timestamps.get(symbol, 0.0)
         if last_tick > 0 and (now - last_tick) <= self.config.max_data_staleness_sec:
@@ -566,10 +568,32 @@ class PaperTradingEngine:
             last_bar_sec = float(df["timestamp"].iloc[-1]) / 1000.0
             step_sec = TIMEFRAME_MS.get(timeframe, 3_600_000) / 1000.0
             age_sec = now - last_bar_sec
+            if not spec.is_24_7 and not is_market_open_utc(spec):
+                # Allow non-24/7 markets (equities, ETF, FX, commodities) during off-hours / weekends
+                if age_sec <= 5 * 86400:
+                    return True, "OK (pasar tutup)"
             if age_sec <= (step_sec + self.config.max_data_staleness_sec):
                 return True, "OK"
             return False, f"Data {symbol} usang ({int(age_sec)}s > batas {int(step_sec + self.config.max_data_staleness_sec)}s)."
         return False, f"Data pasar {symbol} tidak tersedia."
+
+    def _fx_rate(self, symbol: str) -> float:
+        try:
+            return float(self.market_data.get_quote_to_usd(symbol))
+        except Exception:  # noqa: BLE001
+            return 1.0
+
+    def _position_fx_rate(self, pos: dict[str, Any]) -> float:
+        spec = resolve_instrument(str(pos.get("symbol", "")))
+        if spec.quote_currency in ("USD", "USDT", "USDC", "FDUSD", "BUSD"):
+            return 1.0
+        qty = float(pos.get("qty", 0.0) or 0.0)
+        entry = float(pos.get("entry_price", 0.0) or 0.0)
+        lev = max(1, int(pos.get("leverage", 1) or 1))
+        margin = float(pos.get("margin_used", 0.0) or 0.0)
+        if margin > 0 and qty > 0 and entry > 0:
+            return max(1e-9, (margin * lev) / (qty * entry))
+        return self._fx_rate(spec.symbol)
 
     @staticmethod
     def _check_loss_cooldown(state: dict[str, Any]) -> tuple[bool, str]:
@@ -775,7 +799,8 @@ class PaperTradingEngine:
             timeframe=timeframe,
             enabled=self.config.enable_derivatives_features,
         )
-        if self.config.enable_alpha_features and symbol.upper().strip() != "BTC/USDT":
+        spec = resolve_instrument(symbol)
+        if self.config.enable_alpha_features and spec.asset_class == "crypto" and spec.symbol != "BTC/USDT":
             try:
                 btc_df = self.market_data.fetch_ohlcv("BTC/USDT", timeframe=timeframe, limit=limit, use_cache=True)
                 enriched = merge_btc_context_causal(enriched, btc_df)
@@ -892,8 +917,10 @@ class PaperTradingEngine:
         events: list[dict[str, Any]] = []
         self.funnel_tracker.begin_cycle()
 
+        all_crypto_watchlist = all(resolve_instrument(s).provider == "ccxt" for s in symbols)
         if (
             self.config.enable_auto_scanner
+            and all_crypto_watchlist
             and (time.time() - self._last_auto_scan_ts) >= float(self.config.scanner_refresh_minutes) * 60.0
         ):
             try:
@@ -1220,8 +1247,14 @@ class PaperTradingEngine:
             }
             held_pos = self.db.get_position(sym)
 
+            sym_spec = resolve_instrument(sym)
             self.latest_scans[sym] = {
                 "symbol": sym,
+                "asset_class": sym_spec.asset_class,
+                "badge": sym_spec.badge,
+                "provider": sym_spec.provider,
+                "quote_currency": sym_spec.quote_currency,
+                "market_open": is_market_open_utc(sym_spec),
                 "timeframe": timeframe,
                 "price": round(live_price, 4),
                 "prob_up": round(eff_prob_up, 4),
@@ -1358,6 +1391,10 @@ class PaperTradingEngine:
                     for s_key, s_df in ohlcv_by_symbol.items()
                     if s_df is not None and len(s_df) >= 25
                 }
+                fx_rates_open = {
+                    str(p.get("symbol", "")).upper(): self._position_fx_rate(p)
+                    for p in current_positions
+                }
                 corr_guard = self.risk_manager.evaluate_correlation_and_heat(
                     candidate_symbol=sym,
                     candidate_side=entry_pos_side,
@@ -1365,6 +1402,7 @@ class PaperTradingEngine:
                     open_positions=current_positions,
                     returns_by_symbol=returns_by_symbol,
                     equity=equity,
+                    fx_rates_by_symbol=fx_rates_open,
                 )
                 if not corr_guard.allowed:
                     self.funnel_tracker.record_rejection("CORRELATION_BLOCKED")
@@ -1426,6 +1464,7 @@ class PaperTradingEngine:
                     * corr_guard.size_multiplier
                 )
 
+                fx_rate = self._fx_rate(sym)
                 side_win_prob = (1.0 - eff_prob_up) if entry_pos_side == "SHORT" else eff_prob_up
                 planner = (
                     self.risk_manager.plan_short_entry
@@ -1448,26 +1487,42 @@ class PaperTradingEngine:
                     sl_mult_factor=crew_sel.sl_mult_factor,
                     tp_mult_factor=crew_sel.tp_mult_factor,
                     tp1_mult_factor=crew_sel.tp1_mult_factor,
+                    fx_rate=fx_rate,
                 )
                 if plan.approved:
                     self.funnel_tracker.record_stage("risk_pass")
                     current_exposure = sum(
-                        p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"])
+                        p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"]) * self._position_fx_rate(p)
                         for p in current_positions
                     )
+                    sym_spec = resolve_instrument(sym)
                     try:
-                        fill = self.broker.execute_entry(
-                            pos_side=entry_pos_side,
-                            symbol=sym,
-                            qty=plan.qty,
-                            market_price=live_price,
-                            expected_entry=plan.entry_price,
-                            expected_fee=plan.fee,
-                            expected_slippage=plan.slippage_cost,
-                            stop_loss=plan.stop_loss,
-                            take_profit=plan.take_profit,
-                            current_total_exposure_usd=current_exposure,
-                        )
+                        if sym_spec.provider != "ccxt":
+                            # Multi-asset non-CCXT instruments always settle via safe local paper ledger
+                            fill = OrderExecutionResult(
+                                broker_mode="PAPER_LOCAL",
+                                exchange="yahoo_paper",
+                                symbol=sym,
+                                side="SELL" if entry_pos_side == "SHORT" else "BUY",
+                                qty=plan.qty,
+                                fill_price=plan.entry_price,
+                                notional=plan.qty * plan.entry_price * fx_rate,
+                                fee=plan.fee,
+                                slippage_cost=plan.slippage_cost,
+                            )
+                        else:
+                            fill = self.broker.execute_entry(
+                                pos_side=entry_pos_side,
+                                symbol=sym,
+                                qty=plan.qty,
+                                market_price=live_price,
+                                expected_entry=plan.entry_price,
+                                expected_fee=plan.fee,
+                                expected_slippage=plan.slippage_cost,
+                                stop_loss=plan.stop_loss,
+                                take_profit=plan.take_profit,
+                                current_total_exposure_usd=current_exposure,
+                            )
                     except Exception as exc:  # noqa: BLE001
                         self.funnel_tracker.record_rejection("BROKER_ERROR")
                         self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, f"Broker err: {exc}")
@@ -1617,7 +1672,13 @@ class PaperTradingEngine:
         state = self.db.get_account_state()
         positions_after = self.db.get_positions()
         positions_value = sum(
-            sum(self._position_margin_and_upnl(p, self.last_prices.get(p["symbol"], p["entry_price"])))
+            sum(
+                self._position_margin_and_upnl(
+                    p,
+                    self.last_prices.get(p["symbol"], p["entry_price"]),
+                    fx_rate=self._position_fx_rate(p),
+                )
+            )
             for p in positions_after
         )
         equity = state["cash"] + positions_value
@@ -1825,8 +1886,9 @@ class PaperTradingEngine:
         close_qty = float(pt.close_qty)
         entry_price = float(pos["entry_price"])
         raw_exit_price = float(pt.raw_exit_price)
+        pos_fx = self._position_fx_rate(pos)
         expected_exit, expected_exit_fee, expected_slip = self.risk_manager.apply_exit_costs(
-            raw_exit_price, close_qty, side=pos_side
+            raw_exit_price, close_qty, side=pos_side, fx_rate=pos_fx
         )
 
         pos_broker_mode = pos.get("broker_mode", "PAPER_LOCAL")
@@ -1865,11 +1927,11 @@ class PaperTradingEngine:
 
         total_margin = float(pos.get("margin_used", 0.0) or 0.0)
         if total_margin <= 0.0:
-            total_margin = (total_qty * entry_price) / pos_lev
+            total_margin = (total_qty * entry_price * pos_fx) / pos_lev
         close_frac = min(1.0, close_qty / total_qty) if total_qty > 0 else 1.0
         margin_released = total_margin * close_frac
         remaining_margin = max(0.0, total_margin - margin_released)
-        entry_fee = close_qty * entry_price * self.risk_manager.params.fee_rate
+        entry_fee = close_qty * entry_price * pos_fx * self.risk_manager.params.fee_rate
         realized_pnl, realized_pnl_pct = self.risk_manager.compute_pnl(
             side=pos_side,
             entry_price=entry_price,
@@ -1878,6 +1940,7 @@ class PaperTradingEngine:
             entry_fee=entry_fee,
             exit_fee=exit_fee,
             margin_used=margin_released,
+            fx_rate=pos_fx,
         )
 
         state = self.db.get_account_state()
@@ -1967,8 +2030,9 @@ class PaperTradingEngine:
         pos_lev = max(1, int(pos.get("leverage", 1) or 1))
         qty = float(pos["qty"])
         entry_price = float(pos["entry_price"])
+        pos_fx = self._position_fx_rate(pos)
         expected_exit, expected_exit_fee, expected_slip = self.risk_manager.apply_exit_costs(
-            raw_exit_price, qty, side=pos_side
+            raw_exit_price, qty, side=pos_side, fx_rate=pos_fx
         )
 
         # Match the broker mode that opened this position when possible
@@ -2003,8 +2067,8 @@ class PaperTradingEngine:
 
         margin_used = float(pos.get("margin_used", 0.0) or 0.0)
         if margin_used <= 0.0:
-            margin_used = (qty * entry_price) / pos_lev
-        entry_fee = qty * entry_price * self.risk_manager.params.fee_rate
+            margin_used = (qty * entry_price * pos_fx) / pos_lev
+        entry_fee = qty * entry_price * pos_fx * self.risk_manager.params.fee_rate
         realized_pnl, realized_pnl_pct = self.risk_manager.compute_pnl(
             side=pos_side,
             entry_price=entry_price,
@@ -2013,6 +2077,7 @@ class PaperTradingEngine:
             entry_fee=entry_fee,
             exit_fee=exit_fee,
             margin_used=margin_used,
+            fx_rate=pos_fx,
         )
 
         state = self.db.get_account_state()
@@ -2062,20 +2127,29 @@ class PaperTradingEngine:
         }
 
     @staticmethod
-    def _position_margin_and_upnl(pos: dict[str, Any], mark_price: float) -> tuple[float, float]:
+    def _position_margin_and_upnl(
+        pos: dict[str, Any], mark_price: float, fx_rate: float = 1.0
+    ) -> tuple[float, float]:
         qty = float(pos["qty"])
         entry = float(pos["entry_price"])
         side = str(pos.get("side", "LONG")).upper()
         lev = max(1, int(pos.get("leverage", 1) or 1))
+        fx = max(1e-9, float(fx_rate or 1.0))
         margin = float(pos.get("margin_used", 0.0) or 0.0)
         if margin <= 0.0:
-            margin = (qty * entry) / lev
-        upnl = ((entry - mark_price) * qty) if side == "SHORT" else ((mark_price - entry) * qty)
+            margin = (qty * entry * fx) / lev
+        upnl = ((entry - mark_price) * qty * fx) if side == "SHORT" else ((mark_price - entry) * qty * fx)
         return margin, upnl
 
     def _compute_equity(self, cash: float, positions: list[dict[str, Any]]) -> float:
         pos_val = sum(
-            sum(self._position_margin_and_upnl(p, self.last_prices.get(p["symbol"], p["entry_price"])))
+            sum(
+                self._position_margin_and_upnl(
+                    p,
+                    self.last_prices.get(p["symbol"], p["entry_price"]),
+                    fx_rate=self._position_fx_rate(p),
+                )
+            )
             for p in positions
         )
         return float(cash) + float(pos_val)
@@ -2154,7 +2228,8 @@ class PaperTradingEngine:
                 except Exception:  # noqa: BLE001
                     self.last_prices.setdefault(sym, pos["entry_price"])
             mark = self.last_prices.get(sym, pos["entry_price"])
-            margin, upnl = self._position_margin_and_upnl(pos, mark)
+            margin, upnl = self._position_margin_and_upnl(pos, mark, fx_rate=self._position_fx_rate(pos))
+            sym_spec = resolve_instrument(sym)
             val = margin + upnl
             upnl_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
             positions_value += val
@@ -2162,6 +2237,9 @@ class PaperTradingEngine:
             enriched_positions.append(
                 {
                     **pos,
+                    "asset_class": sym_spec.asset_class,
+                    "badge": sym_spec.badge,
+                    "quote_currency": sym_spec.quote_currency,
                     "side": str(pos.get("side", "LONG")).upper(),
                     "leverage": max(1, int(pos.get("leverage", 1) or 1)),
                     "mark_price": round(mark, 4),

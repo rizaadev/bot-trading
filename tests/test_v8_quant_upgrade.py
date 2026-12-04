@@ -546,4 +546,146 @@ async def test_deterministic_gates_block_before_llm_quota(tmp_path, monkeypatch)
     assert res["summary"]["quant_telemetry"]["funnel"]["rejections"].get("MAX_POSITIONS", 0) >= 1
 
 
+def test_multi_asset_instrument_resolution_and_market_hours():
+    from datetime import datetime, timezone
+    from bot.data.instruments import is_market_open_utc, normalize_instrument_symbol, resolve_instrument
+
+    assert normalize_instrument_symbol("btcusdt") == "BTC/USDT"
+    assert normalize_instrument_symbol("eurusd=x") == "EUR/USD"
+    assert normalize_instrument_symbol("xauusd") == "XAU/USD"
+    assert normalize_instrument_symbol("bbca.jk") == "BBCA.JK"
+
+    btc = resolve_instrument("BTC/USDT")
+    paxg = resolve_instrument("PAXG/USDT")
+    nvda = resolve_instrument("NVDA")
+    spy = resolve_instrument("SPY")
+    eur = resolve_instrument("EUR/USD")
+    xau = resolve_instrument("XAU/USD")
+    bbca = resolve_instrument("BBCA.JK")
+
+    assert btc.provider == "ccxt" and btc.asset_class == "crypto" and btc.is_24_7 is True
+    assert paxg.provider == "ccxt" and paxg.asset_class == "commodity" and paxg.is_24_7 is True
+    assert nvda.provider == "yahoo" and nvda.asset_class == "equity" and nvda.quote_currency == "USD"
+    assert spy.provider == "yahoo" and spy.asset_class == "etf" and spy.quote_currency == "USD"
+    assert eur.provider == "yahoo" and eur.asset_class == "forex" and eur.yahoo_symbol == "EURUSD=X"
+    assert xau.provider == "yahoo" and xau.asset_class == "commodity" and xau.yahoo_symbol == "GC=F"
+    assert bbca.provider == "yahoo" and bbca.asset_class == "equity" and bbca.quote_currency == "IDR"
+
+    sat_utc = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    assert is_market_open_utc(btc, sat_utc) is True
+    assert is_market_open_utc(nvda, sat_utc) is False
+    assert is_market_open_utc(eur, sat_utc) is False
+    assert is_market_open_utc(bbca, sat_utc) is False
+
+
+def test_yahoo_ohlcv_fx_sizing_and_ws_filtering(tmp_path, monkeypatch):
+    from bot.data.market_data import MarketDataService
+    from bot.data.ws_stream import ExchangeWebSocketStream
+    from bot.risk.risk_manager import RiskManager, RiskParams
+
+    db = Database(tmp_path / "multi_asset.db")
+    mds = MarketDataService(db=db, offline_mode=False)
+
+    def _fake_yahoo(yahoo_symbol: str, interval: str, range_str: str):
+        base_px = 6000.0 if yahoo_symbol == "BBCA.JK" else 16000.0 if yahoo_symbol == "USDIDR=X" else 220.0
+        ts = [1_700_000_000 + i * 3600 for i in range(40)]
+        closes = [base_px if yahoo_symbol == "USDIDR=X" else base_px + (i % 5) * (base_px * 0.002) for i in range(40)]
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "meta": {"regularMarketPrice": closes[-1]},
+                        "timestamp": ts,
+                        "indicators": {
+                            "quote": [
+                                {
+                                    "open": closes,
+                                    "high": [c * 1.005 for c in closes],
+                                    "low": [c * 0.995 for c in closes],
+                                    "close": closes,
+                                    "volume": [100000.0] * 40,
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr(MarketDataService, "_yahoo_chart_request", staticmethod(_fake_yahoo))
+
+    df_idx = mds.fetch_ohlcv("BBCA.JK", timeframe="1h", limit=30)
+    assert len(df_idx) == 30
+    assert df_idx["close"].iloc[-1] > 5000.0
+    fx = mds.get_quote_to_usd("BBCA.JK")
+    assert abs(fx - (1.0 / 16000.0)) < 1e-7
+
+    # Position sizing & realized PnL must settle accurately in USD for non-USD quoted equities
+    rm = RiskManager(RiskParams(fee_rate=0.001, slippage_rate=0.0, enable_ev_gate=False))
+    plan = rm.plan_long_entry(
+        symbol="BBCA.JK",
+        market_price=6000.0,
+        atr=120.0,
+        cash=10000.0,
+        equity=10000.0,
+        peak_equity=10000.0,
+        day_start_equity=10000.0,
+        open_positions_count=0,
+        fx_rate=fx,
+    )
+    assert plan.approved is True
+    assert 10.0 <= plan.notional <= 2500.0
+    assert plan.qty > 100.0  # Hundreds of IDR shares, not fractional 0.04 shares!
+    pnl_usd, pnl_pct = rm.compute_pnl(
+        side="LONG",
+        entry_price=6000.0,
+        exit_price=6600.0,  # +10%
+        qty=plan.qty,
+        entry_fee=plan.fee,
+        exit_fee=plan.fee,
+        margin_used=plan.margin_required,
+        fx_rate=fx,
+    )
+    assert 9.5 <= pnl_pct <= 10.2
+    assert pnl_usd > 0.0
+
+    # WS stream only subscribes to CCXT crypto pairs
+    ws = ExchangeWebSocketStream(
+        exchange_id="binance",
+        symbols=["BTC/USDT", "NVDA", "EUR/USD", "XAU/USD", "BBCA.JK", "PAXG/USDT"],
+    )
+    assert ws.symbols == ["BTC/USDT", "PAXG/USDT"]
+
+
+def test_api_multi_asset_presets_and_market_chart(tmp_path):
+    from fastapi.testclient import TestClient
+
+    cfg = BotConfig(data_dir=tmp_path / "api_multi", auth_enabled=False)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        presets_res = client.get("/api/instruments/presets")
+        assert presets_res.status_code == 200
+        preset_ids = {p["id"] for p in presets_res.json()["presets"]}
+        assert {"crypto_core", "crypto_gold", "us_equities", "forex_commodities", "idx_bluechips", "all_weather"} <= preset_ids
+
+        res_sym = client.get("/api/instruments/resolve?symbol=EUR/USD")
+        assert res_sym.status_code == 200
+        assert res_sym.json()["asset_class"] == "forex"
+        assert res_sym.json()["yahoo_symbol"] == "EURUSD=X"
+
+        upd = client.put(
+            "/api/settings",
+            json={"watchlist": ["BTC/USDT", "PAXG/USDT", "NVDA", "EUR/USD", "XAU/USD", "BBCA.JK"]},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["watchlist"] == ["BTC/USDT", "PAXG/USDT", "NVDA", "EUR/USD", "XAU/USD", "BBCA.JK"]
+
+        for sym, expected_cls in [("NVDA", "equity"), ("EUR/USD", "forex"), ("XAU/USD", "commodity"), ("BBCA.JK", "equity")]:
+            mkt = client.get(f"/api/market?symbol={sym}&limit=100")
+            assert mkt.status_code == 200
+            assert mkt.json()["instrument"]["asset_class"] == expected_cls
+            assert len(mkt.json()["candles"]) >= 80
+
+
+
 

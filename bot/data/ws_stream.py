@@ -11,7 +11,21 @@ from typing import Any
 
 import websockets
 
+from bot.data.instruments import resolve_instrument
+
 logger = logging.getLogger(__name__)
+
+
+def _filter_ws_symbols(raw_symbols: list[str] | None) -> list[str]:
+    clean: list[str] = []
+    for item in raw_symbols or ["BTC/USDT", "ETH/USDT", "SOL/USDT"]:
+        sym = str(item or "").upper().strip()
+        if not sym:
+            continue
+        spec = resolve_instrument(sym)
+        if spec.provider == "ccxt" and "/" in spec.symbol and spec.symbol not in clean:
+            clean.append(spec.symbol)
+    return clean
 
 
 def _to_binance_stream(symbol: str) -> str:
@@ -37,7 +51,7 @@ class ExchangeWebSocketStream:
         throttle_sec: float = 1.2,
     ) -> None:
         self.exchange_id = exchange_id.lower().strip()
-        self.symbols = [s.upper().strip() for s in (symbols or ["BTC/USDT", "ETH/USDT", "SOL/USDT"]) if s.strip()]
+        self.symbols = _filter_ws_symbols(symbols)
         self._on_tick = on_tick
         self.throttle_sec = float(throttle_sec)
 
@@ -80,8 +94,8 @@ class ExchangeWebSocketStream:
             self.exchange_id = exchange_id.lower().strip()
             changed = True
         if symbols is not None:
-            clean = [s.upper().strip() for s in symbols if s.strip()]
-            if clean and clean != self.symbols:
+            clean = _filter_ws_symbols(symbols)
+            if clean != self.symbols:
                 self.symbols = clean
                 changed = True
         if changed:
@@ -121,6 +135,20 @@ class ExchangeWebSocketStream:
         backoff = 2.0
         while not self._stop_event.is_set():
             self._reconnect_event.clear()
+            if not self.symbols:
+                self.connected = False
+                self.active_provider = "polling_only"
+                self.last_error = None
+                done, _ = await asyncio.wait(
+                    [
+                        asyncio.create_task(self._stop_event.wait()),
+                        asyncio.create_task(self._reconnect_event.wait()),
+                    ],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    task.result()
+                continue
             providers = self._ordered_providers()
             for provider in providers:
                 if self._stop_event.is_set():

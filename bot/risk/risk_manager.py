@@ -149,6 +149,7 @@ class RiskManager:
         sl_mult_factor: float = 1.0,
         tp_mult_factor: float = 1.0,
         tp1_mult_factor: float = 1.0,
+        fx_rate: float = 1.0,
     ) -> PositionOrderPlan:
         """Compute ATR-sized LONG entry plan under strict risk & margin limits."""
         allowed, breaker_reason = self.check_circuit_breakers(
@@ -229,12 +230,13 @@ class RiskManager:
                     kelly_multiplier=kelly_mult,
                 )
 
+        fx = max(1e-9, float(fx_rate or 1.0))
         risk_budget = equity * self.params.risk_per_trade_pct * mult * kelly_mult
-        qty_by_risk = risk_budget / stop_distance
+        qty_by_risk = risk_budget / (stop_distance * fx)
 
         max_notional_cap = equity * self.params.max_position_pct * min(1.0, mult) * lev
         max_cash_notional = (cash * lev) / (1.0 + self.params.fee_rate * lev)
-        allowed_notional = min(qty_by_risk * effective_entry, max_notional_cap, max_cash_notional)
+        allowed_notional = min(qty_by_risk * effective_entry * fx, max_notional_cap, max_cash_notional)
 
         if allowed_notional < self.params.min_order_notional:
             return PositionOrderPlan(
@@ -246,12 +248,12 @@ class RiskManager:
                 kelly_multiplier=kelly_mult,
             )
 
-        qty = allowed_notional / effective_entry
-        notional = qty * effective_entry
+        qty = allowed_notional / (effective_entry * fx)
+        notional = qty * effective_entry * fx
         margin_required = notional / lev
         fee = notional * self.params.fee_rate
-        slippage_cost = qty * (effective_entry - market_price)
-        actual_risk = qty * (effective_entry - stop_loss)
+        slippage_cost = qty * (effective_entry - market_price) * fx
+        actual_risk = qty * (effective_entry - stop_loss) * fx
 
         return PositionOrderPlan(
             approved=True,
@@ -291,6 +293,7 @@ class RiskManager:
         sl_mult_factor: float = 1.0,
         tp_mult_factor: float = 1.0,
         tp1_mult_factor: float = 1.0,
+        fx_rate: float = 1.0,
     ) -> PositionOrderPlan:
         """Compute ATR-sized Perpetual Futures SHORT entry plan with isolated liquidation guard."""
         allowed, breaker_reason = self.check_circuit_breakers(
@@ -382,12 +385,13 @@ class RiskManager:
                     kelly_multiplier=kelly_mult,
                 )
 
+        fx = max(1e-9, float(fx_rate or 1.0))
         risk_budget = equity * self.params.risk_per_trade_pct * mult * kelly_mult
-        qty_by_risk = risk_budget / stop_distance
+        qty_by_risk = risk_budget / (stop_distance * fx)
 
         max_notional_cap = equity * self.params.max_position_pct * min(1.0, mult) * lev
         max_cash_notional = (cash * lev) / (1.0 + self.params.fee_rate * lev)
-        allowed_notional = min(qty_by_risk * effective_entry, max_notional_cap, max_cash_notional)
+        allowed_notional = min(qty_by_risk * effective_entry * fx, max_notional_cap, max_cash_notional)
 
         if allowed_notional < self.params.min_order_notional:
             return PositionOrderPlan(
@@ -399,12 +403,12 @@ class RiskManager:
                 kelly_multiplier=kelly_mult,
             )
 
-        qty = allowed_notional / effective_entry
-        notional = qty * effective_entry
+        qty = allowed_notional / (effective_entry * fx)
+        notional = qty * effective_entry * fx
         margin_required = notional / lev
         fee = notional * self.params.fee_rate
-        slippage_cost = qty * (market_price - effective_entry)
-        actual_risk = qty * (stop_loss - effective_entry)
+        slippage_cost = qty * (market_price - effective_entry) * fx
+        actual_risk = qty * (stop_loss - effective_entry) * fx
 
         return PositionOrderPlan(
             approved=True,
@@ -557,20 +561,21 @@ class RiskManager:
         return ExitCheck(should_exit=False)
 
     def apply_exit_costs(
-        self, raw_exit_price: float, qty: float, side: str = "LONG"
+        self, raw_exit_price: float, qty: float, side: str = "LONG", fx_rate: float = 1.0
     ) -> tuple[float, float, float]:
         """Return (effective_exit_price, fee, slippage_cost) for LONG (sell) or SHORT (buy-to-cover)."""
+        fx = max(1e-9, float(fx_rate or 1.0))
         if str(side).upper() == "SHORT":
             effective_exit = raw_exit_price * (1.0 + self.params.slippage_rate)
-            notional = qty * effective_exit
+            notional = qty * effective_exit * fx
             fee = notional * self.params.fee_rate
-            slippage_cost = qty * (effective_exit - raw_exit_price)
+            slippage_cost = qty * (effective_exit - raw_exit_price) * fx
             return effective_exit, fee, slippage_cost
 
         effective_exit = raw_exit_price * (1.0 - self.params.slippage_rate)
-        proceeds = qty * effective_exit
+        proceeds = qty * effective_exit * fx
         fee = proceeds * self.params.fee_rate
-        slippage_cost = qty * (raw_exit_price - effective_exit)
+        slippage_cost = qty * (raw_exit_price - effective_exit) * fx
         return effective_exit, fee, slippage_cost
 
     @staticmethod
@@ -582,14 +587,16 @@ class RiskManager:
         entry_fee: float,
         exit_fee: float = 0.0,
         margin_used: float | None = None,
+        fx_rate: float = 1.0,
     ) -> tuple[float, float]:
         """Return (net_realized_pnl, pnl_pct_on_margin_or_cost)."""
+        fx = max(1e-9, float(fx_rate or 1.0))
         if str(side).upper() == "SHORT":
-            raw_pnl = (entry_price - exit_price) * qty
+            raw_pnl = (entry_price - exit_price) * qty * fx
         else:
-            raw_pnl = (exit_price - entry_price) * qty
+            raw_pnl = (exit_price - entry_price) * qty * fx
         net_pnl = raw_pnl - entry_fee - exit_fee
-        base = float(margin_used) if (margin_used and margin_used > 0) else (qty * entry_price + entry_fee)
+        base = float(margin_used) if (margin_used and margin_used > 0) else (qty * entry_price * fx + entry_fee)
         pnl_pct = (net_pnl / base * 100.0) if base > 0 else 0.0
         return net_pnl, pnl_pct
 
@@ -618,10 +625,14 @@ class RiskManager:
         open_positions: list[dict[str, Any]],
         returns_by_symbol: dict[str, Any],
         equity: float,
+        fx_rates_by_symbol: dict[str, float] | None = None,
     ) -> CorrelationGuardResult:
         """Protect against concentrated correlated bets and excessive open stop-loss portfolio heat."""
+        fx_map = fx_rates_by_symbol or {}
         total_risk_usd = sum(
-            float(p.get("qty", 0.0)) * abs(float(p.get("entry_price", 0.0)) - float(p.get("stop_loss", 0.0)))
+            float(p.get("qty", 0.0))
+            * abs(float(p.get("entry_price", 0.0)) - float(p.get("stop_loss", 0.0)))
+            * max(1e-9, float(fx_map.get(str(p.get("symbol", "")).upper(), 1.0)))
             for p in open_positions
         )
         portfolio_heat = total_risk_usd / max(float(equity), 1e-9)

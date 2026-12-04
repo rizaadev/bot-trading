@@ -11,6 +11,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from bot.data.instruments import resolve_instrument
 from bot.data.market_data import TIMEFRAME_MS
 from bot.database import Database
 
@@ -103,7 +104,7 @@ class DerivativesDataService:
 
     def fetch_funding_history(self, symbol: str, limit: int = 500) -> pd.DataFrame:
         sym = symbol.upper()
-        if self.offline_mode:
+        if self.offline_mode or not resolve_instrument(sym).has_derivatives:
             return pd.DataFrame(columns=["timestamp", "value"])
 
         cached = self.db.get_derivatives(sym, "funding_rate", limit=limit)
@@ -156,7 +157,7 @@ class DerivativesDataService:
         sym = symbol.upper()
         period = OI_PERIOD_MAP.get(timeframe, "1h")
         metric = f"oi_{period}"
-        if self.offline_mode:
+        if self.offline_mode or not resolve_instrument(sym).has_derivatives:
             return pd.DataFrame(columns=["timestamp", "value"])
 
         cached = self.db.get_derivatives(sym, metric, limit=limit)
@@ -254,7 +255,7 @@ class DerivativesDataService:
         enabled: bool = True,
     ) -> pd.DataFrame:
         """Merge Funding Rate, Open Interest, and Fear & Greed causally into OHLCV."""
-        if not enabled:
+        if not enabled or not resolve_instrument(symbol).has_derivatives:
             return merge_derivatives_causal(ohlcv_df, None, None, None)
 
         if self.offline_mode:
@@ -276,6 +277,22 @@ class DerivativesDataService:
                 ttl = 30.0 if c_snap.get("source") == "DEGRADED_FALLBACK" else self.cache_ttl_sec
                 if (now - c_ts) < ttl:
                     return c_snap
+
+        if not resolve_instrument(sym).has_derivatives:
+            snap = {
+                "symbol": sym,
+                "funding_rate_pct": 0.0,
+                "funding_rate_bps": 0.0,
+                "basis_pct": 0.0,
+                "open_interest_usd": 0.0,
+                "oi_change_24h_pct": 0.0,
+                "fear_greed_value": 50,
+                "fear_greed_label": "Neutral",
+                "source": "NON_CRYPTO_NEUTRAL",
+            }
+            with self._lock:
+                self._live_cache[sym] = (now, snap)
+            return snap
 
         if self.offline_mode:
             snap = {

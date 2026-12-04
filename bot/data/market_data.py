@@ -1,4 +1,4 @@
-"""Public crypto market data provider powered by CCXT with SQLite caching."""
+"""Unified market data provider supporting Crypto (CCXT) and Multi-Asset (Yahoo Finance) with SQLite caching."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 import ccxt
+import httpx
 import numpy as np
 import pandas as pd
 
+from bot.data.instruments import is_market_open_utc, normalize_instrument_symbol, resolve_instrument
 from bot.database import Database
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,34 @@ TIMEFRAME_MS: dict[str, int] = {
 }
 
 FALLBACK_EXCHANGES = ("binance", "bybit", "okx", "kucoin")
+
+YAHOO_INTERVAL_CONFIG: dict[str, tuple[str, str]] = {
+    "1m": ("1m", "7d"),
+    "5m": ("5m", "60d"),
+    "15m": ("15m", "60d"),
+    "30m": ("30m", "60d"),
+    "1h": ("1h", "730d"),
+    "2h": ("1h", "730d"),
+    "4h": ("1h", "730d"),
+    "1d": ("1d", "5y"),
+}
+
+OFFLINE_QUOTE_USD_RATES: dict[str, float] = {
+    "USD": 1.0,
+    "USDT": 1.0,
+    "USDC": 1.0,
+    "FDUSD": 1.0,
+    "BUSD": 1.0,
+    "IDR": 1.0 / 16200.0,
+    "JPY": 1.0 / 152.0,
+    "EUR": 1.085,
+    "GBP": 1.27,
+    "AUD": 0.65,
+    "CAD": 0.72,
+    "CHF": 1.13,
+    "SGD": 0.74,
+    "HKD": 1.0 / 7.8,
+}
 
 
 def generate_synthetic_ohlcv(
@@ -84,6 +114,102 @@ class MarketDataService:
         self.exchange_id = exchange_id.lower().strip()
         self.offline_mode = offline_mode
         self._clients: dict[str, ccxt.Exchange] = {}
+        self._quote_cache: dict[str, tuple[float, float]] = {}
+        self._fx_cache: dict[str, tuple[float, float]] = {}
+
+    def _cache_source_key(self, symbol: str) -> str:
+        spec = resolve_instrument(symbol)
+        return "yahoo" if spec.provider == "yahoo" else self.exchange_id
+
+    @staticmethod
+    def _yahoo_chart_request(yahoo_symbol: str, interval: str, range_str: str) -> dict[str, Any]:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; OctaviqBot/7.3)"}
+        with httpx.Client(timeout=12.0, follow_redirects=True) as client:
+            resp = client.get(url, params={"interval": interval, "range": range_str}, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+
+    def _fetch_yahoo_ohlcv_tuples(
+        self, yahoo_symbol: str, timeframe: str, limit: int
+    ) -> list[tuple[int, float, float, float, float, float]]:
+        y_interval, y_range = YAHOO_INTERVAL_CONFIG.get(timeframe, ("1h", "730d"))
+        payload = self._yahoo_chart_request(yahoo_symbol, y_interval, y_range)
+        results = (payload.get("chart") or {}).get("result") or []
+        if not results:
+            return []
+        res0 = results[0]
+        timestamps = res0.get("timestamp") or []
+        quote = ((res0.get("indicators") or {}).get("quote") or [{}])[0]
+        opens = quote.get("open") or []
+        highs = quote.get("high") or []
+        lows = quote.get("low") or []
+        closes = quote.get("close") or []
+        volumes = quote.get("volume") or []
+
+        rows: list[tuple[int, float, float, float, float, float]] = []
+        n = min(len(timestamps), len(closes))
+        for i in range(n):
+            ts_s = timestamps[i]
+            c = closes[i]
+            if ts_s is None or c is None:
+                continue
+            o = opens[i] if i < len(opens) and opens[i] is not None else c
+            h = highs[i] if i < len(highs) and highs[i] is not None else max(o, c)
+            l_px = lows[i] if i < len(lows) and lows[i] is not None else min(o, c)
+            v = volumes[i] if i < len(volumes) and volumes[i] is not None else 0.0
+            try:
+                rows.append((int(ts_s) * 1000, float(o), float(h), float(l_px), float(c), max(0.0, float(v))))
+            except (TypeError, ValueError):
+                continue
+
+        if timeframe in ("2h", "4h") and rows:
+            rule = "2h" if timeframe == "2h" else "4h"
+            raw_df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+            raw_df["dt"] = pd.to_datetime(raw_df["timestamp"], unit="ms", utc=True)
+            raw_df = raw_df.set_index("dt")
+            resamp = (
+                raw_df.resample(rule)
+                .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+                .dropna(subset=["open", "high", "low", "close"])
+            )
+            rows = [
+                (
+                    int(idx.timestamp() * 1000),
+                    float(r["open"]),
+                    float(r["high"]),
+                    float(r["low"]),
+                    float(r["close"]),
+                    float(r["volume"]),
+                )
+                for idx, r in resamp.iterrows()
+            ]
+        return rows[-(limit + 5) :] if rows else []
+
+    def get_quote_to_usd(self, symbol: str) -> float:
+        """Return conversion multiplier from the instrument's quote currency into USD."""
+        spec = resolve_instrument(symbol)
+        cur = spec.quote_currency.upper().strip()
+        if cur in ("USD", "USDT", "USDC", "FDUSD", "BUSD"):
+            return 1.0
+        now = time.time()
+        cached = self._fx_cache.get(cur)
+        if cached and (now - cached[1]) < 600.0:
+            return cached[0]
+
+        rate = OFFLINE_QUOTE_USD_RATES.get(cur, 1.0)
+        if not self.offline_mode:
+            try:
+                payload = self._yahoo_chart_request(f"USD{cur}=X", "1h", "5d")
+                res = (payload.get("chart") or {}).get("result") or []
+                px = float((res[0].get("meta") or {}).get("regularMarketPrice") or 0.0) if res else 0.0
+                if px > 0:
+                    rate = 1.0 / px
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("FX USD%s=X lookup failed, using fallback rate %.6g: %s", cur, rate, exc)
+
+        self._fx_cache[cur] = (float(rate), now)
+        return float(rate)
 
     def _get_client(self, exchange_id: str) -> ccxt.Exchange:
         if exchange_id not in self._clients:
@@ -114,38 +240,54 @@ class MarketDataService:
         use_cache: bool = True,
         force_refresh: bool = False,
     ) -> pd.DataFrame:
-        """Fetch historical OHLCV candles with pagination and SQLite caching."""
-        symbol = symbol.upper().strip()
+        """Fetch historical OHLCV candles from CCXT or Yahoo Finance with SQLite caching."""
+        spec = resolve_instrument(symbol)
+        symbol = spec.symbol
+        cache_source = self._cache_source_key(symbol)
         step_ms = TIMEFRAME_MS.get(timeframe, 3_600_000)
 
         if self.offline_mode:
-            cached = self.db.get_ohlcv(self.exchange_id, symbol, timeframe, limit=limit)
+            cached = self.db.get_ohlcv(cache_source, symbol, timeframe, limit=limit)
             if len(cached) >= min(limit, 300):
                 return pd.DataFrame(cached)
             seed = sum(ord(ch) for ch in f"{symbol}:{timeframe}")
-            base = 65000.0 if "BTC" in symbol else (3200.0 if "ETH" in symbol else 160.0)
+            base = spec.base_synthetic_price
             df = generate_synthetic_ohlcv(bars=limit, start_price=base, timeframe=timeframe, seed=seed)
             rows = [
                 (int(r.timestamp), r.open, r.high, r.low, r.close, r.volume)
                 for r in df.itertuples(index=False)
             ]
-            self.db.upsert_ohlcv(self.exchange_id, symbol, timeframe, rows)
+            self.db.upsert_ohlcv(cache_source, symbol, timeframe, rows)
             return df
 
-        cached_rows = (
-            self.db.get_ohlcv(self.exchange_id, symbol, timeframe, limit=limit) if use_cache else []
-        )
+        cached_rows = self.db.get_ohlcv(cache_source, symbol, timeframe, limit=limit) if use_cache else []
         now_ms = int(time.time() * 1000)
 
+        fresh_window_ms = step_ms if spec.is_24_7 else (step_ms if is_market_open_utc(spec) else max(step_ms, 900_000))
         if (
             use_cache
             and not force_refresh
-            and len(cached_rows) >= limit
-            and (now_ms - int(cached_rows[-1]["timestamp"])) < step_ms
+            and len(cached_rows) >= min(limit, 300 if spec.provider == "yahoo" else limit)
+            and (now_ms - int(cached_rows[-1]["timestamp"])) < fresh_window_ms
         ):
             return self._rows_to_df(cached_rows[-limit:])
 
-        # Determine how far back to pull from exchange
+        if spec.provider == "yahoo":
+            try:
+                yahoo_sym = spec.yahoo_symbol or symbol
+                clean_tuples = self._fetch_yahoo_ohlcv_tuples(yahoo_sym, timeframe, limit)
+                if clean_tuples:
+                    self.db.upsert_ohlcv(cache_source, symbol, timeframe, clean_tuples)
+                merged = self.db.get_ohlcv(cache_source, symbol, timeframe, limit=limit)
+                if merged:
+                    return self._rows_to_df(merged)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Yahoo Finance fetch failed for %s (%s): %s", symbol, timeframe, exc)
+                if cached_rows:
+                    return self._rows_to_df(cached_rows[-limit:])
+                raise RuntimeError(f"Gagal mengambil data pasar multi-aset {symbol}: {exc}") from exc
+
+        # Determine how far back to pull from CCXT exchange
         fetched_rows: list[list[Any]] = []
         last_error: Exception | None = None
 
@@ -180,13 +322,13 @@ class MarketDataService:
                         for b in fetched_rows
                         if len(b) >= 6 and b[4] is not None
                     ]
-                    self.db.upsert_ohlcv(self.exchange_id, symbol, timeframe, clean_tuples)
+                    self.db.upsert_ohlcv(cache_source, symbol, timeframe, clean_tuples)
                     break
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 logger.warning("Exchange %s failed fetching %s %s: %s", ex_id, symbol, timeframe, exc)
 
-        merged = self.db.get_ohlcv(self.exchange_id, symbol, timeframe, limit=limit)
+        merged = self.db.get_ohlcv(cache_source, symbol, timeframe, limit=limit)
         if merged:
             return self._rows_to_df(merged)
 
@@ -197,13 +339,42 @@ class MarketDataService:
         raise RuntimeError(f"Data OHLCV kosong untuk {symbol} ({timeframe}).")
 
     def fetch_ticker_price(self, symbol: str) -> float:
-        """Fetch live last price from public exchange ticker."""
-        symbol = symbol.upper().strip()
+        """Fetch live last price from CCXT exchange or Yahoo Finance quote."""
+        spec = resolve_instrument(symbol)
+        symbol = spec.symbol
+        cache_source = self._cache_source_key(symbol)
+
         if self.offline_mode:
-            cached = self.db.get_ohlcv(self.exchange_id, symbol, "1h", limit=1)
+            cached = self.db.get_ohlcv(cache_source, symbol, "1h", limit=1)
             if cached:
                 return float(cached[-1]["close"])
-            return 65000.0 if "BTC" in symbol else (3200.0 if "ETH" in symbol else 160.0)
+            return spec.base_synthetic_price
+
+        if spec.provider == "yahoo":
+            now = time.time()
+            q_cached = self._quote_cache.get(symbol)
+            if q_cached and (now - q_cached[1]) < 15.0:
+                return q_cached[0]
+            try:
+                yahoo_sym = spec.yahoo_symbol or symbol
+                payload = self._yahoo_chart_request(yahoo_sym, "1h", "5d")
+                res = (payload.get("chart") or {}).get("result") or []
+                if res:
+                    meta = res[0].get("meta") or {}
+                    price = float(meta.get("regularMarketPrice") or 0.0)
+                    if price <= 0.0:
+                        closes = [c for c in (((res[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []) if c is not None]
+                        if closes:
+                            price = float(closes[-1])
+                    if price > 0.0:
+                        self._quote_cache[symbol] = (price, now)
+                        return price
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Yahoo quote failed for %s: %s", symbol, exc)
+            cached = self.db.get_ohlcv(cache_source, symbol, "1h", limit=1)
+            if cached:
+                return float(cached[-1]["close"])
+            raise RuntimeError(f"Tidak bisa mengambil harga live untuk {symbol}.")
 
         for ex_id in self._exchange_order():
             try:
@@ -215,14 +386,16 @@ class MarketDataService:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Ticker failed on %s for %s: %s", ex_id, symbol, exc)
 
-        cached = self.db.get_ohlcv(self.exchange_id, symbol, "1h", limit=1)
+        cached = self.db.get_ohlcv(cache_source, symbol, "1h", limit=1)
         if cached:
             return float(cached[-1]["close"])
         raise RuntimeError(f"Tidak bisa mengambil harga live untuk {symbol}.")
 
     def fetch_order_book(self, symbol: str, depth: int = 10) -> dict[str, Any]:
-        """Fetch top-N order book depth, spread, and Order Book Imbalance (OBI)."""
-        sym = symbol.upper().strip()
+        """Fetch top-N order book depth, spread, and OBI (with quote-book synthetic fallback for non-CCXT)."""
+        spec = resolve_instrument(symbol)
+        sym = spec.symbol
+        cache_source = self._cache_source_key(sym)
         n_levels = max(3, min(25, int(depth or 10)))
         now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -275,7 +448,7 @@ class MarketDataService:
                 "timestamp": now_iso,
             }
 
-        if not self.offline_mode:
+        if not self.offline_mode and spec.has_orderbook and spec.provider == "ccxt":
             fetch_cap = max(50, n_levels)
             for ex_id in self._exchange_order():
                 try:
@@ -288,12 +461,12 @@ class MarketDataService:
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Order book fetch failed on %s for %s: %s", ex_id, sym, exc)
 
-        # Deterministic synthetic order book anchored to latest cached/live price (offline or fallback)
+        # Deterministic synthetic order book anchored to latest cached/live price (offline, fallback, or non-L2 asset)
         try:
             ref_price = self.fetch_ticker_price(sym)
         except Exception:  # noqa: BLE001
-            ref_price = 65000.0 if "BTC" in sym else (3200.0 if "ETH" in sym else 160.0)
-        cached = self.db.get_ohlcv(self.exchange_id, sym, "1h", limit=5)
+            ref_price = spec.base_synthetic_price
+        cached = self.db.get_ohlcv(cache_source, sym, "1h", limit=5)
         bias = 0.0
         if len(cached) >= 2:
             prev_c = float(cached[-2]["close"])
@@ -301,8 +474,8 @@ class MarketDataService:
             if prev_c > 0:
                 bias = max(-0.22, min(0.22, (last_c - prev_c) / prev_c * 8.0))
 
-        base_step = max(ref_price * 0.00018, 1e-6)
-        base_notional = 45_000.0 if "BTC" in sym else (28_000.0 if "ETH" in sym else 16_000.0)
+        base_step = max(ref_price * (0.00012 if not spec.has_orderbook else 0.00018), 1e-6)
+        base_notional = 45_000.0 if "BTC" in sym else (28_000.0 if "ETH" in sym else (50_000.0 if not spec.has_orderbook else 16_000.0))
         syn_bids: list[list[float]] = []
         syn_asks: list[list[float]] = []
         for idx in range(n_levels):
@@ -313,7 +486,8 @@ class MarketDataService:
             a_usd = base_notional * lvl_mult * (1.0 - bias)
             syn_bids.append([b_px, b_usd / b_px])
             syn_asks.append([a_px, a_usd / a_px])
-        return _pack_book(syn_bids, syn_asks, source="SYNTHETIC_FALLBACK")
+        source_label = "MARKET_QUOTE_BOOK" if (not self.offline_mode and not spec.has_orderbook) else "SYNTHETIC_FALLBACK"
+        return _pack_book(syn_bids, syn_asks, source=source_label)
 
     @staticmethod
     def _rows_to_df(rows: list[dict[str, Any]]) -> pd.DataFrame:

@@ -1,4 +1,4 @@
-"""Free crypto news RSS aggregator for dashboard context and offline sentiment fallback."""
+"""Free multi-asset financial & crypto news RSS aggregator for AI context and sentiment fallback."""
 
 from __future__ import annotations
 
@@ -11,20 +11,23 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
+from bot.data.instruments import INSTRUMENT_NEWS_KEYWORDS, get_asset_news_keywords, resolve_instrument
+
 logger = logging.getLogger(__name__)
 
-RSS_SOURCES: list[tuple[str, str]] = [
+CRYPTO_RSS_SOURCES: list[tuple[str, str]] = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     ("Cointelegraph", "https://cointelegraph.com/rss"),
 ]
 
-ASSET_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "BTC": ("bitcoin", "btc", "spot etf", "satoshi", "fed", "macro"),
-    "ETH": ("ethereum", "eth", "vitalik", "layer 2", "l2", "defi", "staking"),
-    "SOL": ("solana", "sol", "jupiter", "phantom", "meme"),
-    "BNB": ("binance", "bnb", "bsc"),
-    "XRP": ("ripple", "xrp", "sec"),
-}
+GLOBAL_MARKETS_RSS_SOURCES: list[tuple[str, str]] = [
+    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex"),
+    ("CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15839069"),
+]
+
+RSS_SOURCES: list[tuple[str, str]] = CRYPTO_RSS_SOURCES + GLOBAL_MARKETS_RSS_SOURCES
+
+ASSET_KEYWORDS: dict[str, tuple[str, ...]] = INSTRUMENT_NEWS_KEYWORDS
 
 
 class NewsItem(BaseModel):
@@ -67,19 +70,25 @@ class NewsFeedService:
         if not symbol:
             return self._cached_items[:limit]
 
-        base = symbol.upper().split("/")[0]
-        keywords = ASSET_KEYWORDS.get(base, (base.lower(), "crypto", "bitcoin"))
+        spec = resolve_instrument(symbol)
+        keywords = get_asset_news_keywords(symbol)
         matched: list[NewsItem] = []
+        sector: list[NewsItem] = []
         general: list[NewsItem] = []
 
+        crypto_sources = {name for name, _ in CRYPTO_RSS_SOURCES}
         for item in self._cached_items:
             blob = f"{item.title} {item.summary}".lower()
             if any(kw in blob for kw in keywords):
                 matched.append(item)
+            elif spec.asset_class == "crypto" and item.source in crypto_sources:
+                sector.append(item)
+            elif spec.asset_class != "crypto" and item.source not in crypto_sources:
+                sector.append(item)
             else:
                 general.append(item)
 
-        combined = matched[:limit]
+        combined = (matched + sector)[:limit]
         if len(combined) < limit:
             combined.extend(general[: limit - len(combined)])
         return combined
