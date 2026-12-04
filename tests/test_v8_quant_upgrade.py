@@ -1098,6 +1098,40 @@ def test_audit_fixes_derivatives_keys_directional_heat_bybit_sl_reconcile_and_us
     assert _classify_cooldown_seconds(RuntimeError("HTTP 404: model_not_found")) == 1800.0
 
 
+def test_atomic_sqlite_backup_script_integrity_and_retention(tmp_path):
+    import gzip
+    import sqlite3
+    from deploy.backup_db import backup_sqlite_database
+
+    db_path = tmp_path / "trading_bot.db"
+    db = Database(db_path)
+    db.update_account_state(cash=45.0, equity=45.0)
+
+    out_dir = tmp_path / "backups"
+    # Create 4 fake older backups + 1 live backup and enforce keep=3
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for ts in ("20260101_030000", "20260102_030000", "20260103_030000"):
+        (out_dir / f"trading_bot_{ts}.db.gz").write_bytes(b"old")
+
+    bk = backup_sqlite_database(db_path, out_dir, keep=3, compress=True)
+    assert bk.exists() and bk.suffix == ".gz"
+    remaining = sorted(out_dir.glob("trading_bot_*.db.gz"))
+    assert len(remaining) == 3
+    assert bk in remaining
+
+    # Decompress and confirm SQLite integrity + state row survived
+    restored = tmp_path / "restored.db"
+    with gzip.open(bk, "rb") as f_in:
+        restored.write_bytes(f_in.read())
+    conn = sqlite3.connect(str(restored))
+    try:
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        cash_val = conn.execute("SELECT cash FROM account_state LIMIT 1;").fetchone()[0]
+        assert float(cash_val) == 45.0
+    finally:
+        conn.close()
+
+
 
 
 

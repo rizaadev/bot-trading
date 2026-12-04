@@ -3556,6 +3556,49 @@ function bindEvents() {
     toast("Preset 2-Way Futures (2x · LONG+SHORT · SMART_MAKER) diisi. Pastikan saldo USDT Futures Testnet tersedia lalu klik Save.", "info");
   });
 
+  function applyMicroCapitalPreset() {
+    if ($("setMarketType")) $("setMarketType").value = "futures";
+    if ($("setFuturesLev")) $("setFuturesLev").value = 2;
+    if ($("setEnableShort")) $("setEnableShort").checked = true;
+    if ($("setOrderType")) $("setOrderType").value = "SMART_MAKER";
+    if ($("setNativeSlTp")) $("setNativeSlTp").checked = true;
+    if ($("setUserDataWs")) $("setUserDataWs").checked = true;
+
+    if ($("setWatchlist")) $("setWatchlist").value = "SOL/USDT,XRP/USDT,DOGE/USDT";
+    if ($("setTimeframe")) $("setTimeframe").value = "1h";
+    if ($("setAutoScanner")) $("setAutoScanner").checked = false;
+
+    if ($("setRiskPct")) $("setRiskPct").value = "2.00";
+    if ($("setMaxPosPct")) $("setMaxPosPct").value = "35.0";
+    if ($("setMaxOpen")) $("setMaxOpen").value = 2;
+    if ($("setAtrSl")) $("setAtrSl").value = "2.0";
+    if ($("setAtrTp")) $("setAtrTp").value = "3.0";
+    if ($("setEnablePartialTp")) $("setEnablePartialTp").checked = false;
+    if ($("setBeOnTp1")) $("setBeOnTp1").checked = false;
+    if ($("setDailyLoss")) $("setDailyLoss").value = "4.0";
+    if ($("setMaxDd")) $("setMaxDd").value = "12.0";
+    if ($("setMaxConsecLoss")) $("setMaxConsecLoss").value = 3;
+    if ($("setLossCooldown")) $("setLossCooldown").value = 120;
+    if ($("setCorrGuard")) $("setCorrGuard").checked = true;
+    if ($("setMaxHeat")) $("setMaxHeat").value = "5.0";
+
+    if ($("setEnableEvGate")) $("setEnableEvGate").checked = true;
+    if ($("setMinEvEdgePct")) $("setMinEvEdgePct").value = "0.08";
+    if ($("setEnableKelly")) $("setEnableKelly").checked = false;
+    if ($("setEnableVetting")) $("setEnableVetting").checked = true;
+    if ($("setMacroGuard")) $("setMacroGuard").checked = true;
+
+    syncSettingsToggleDependencies();
+    markSettingsDirty(true);
+    toast(
+      "Preset Modal Mikro ($30–$50) diisi: Futures 2x, SOL/XRP/DOGE, 1h, Risiko 2%, Maks 35%/koin, Maks 2 posisi, Partial TP1 OFF, SL Bursa ON, Daily Loss 4%. Klik 'Simpan Semua Pengaturan' untuk menerapkan.",
+      "info"
+    );
+  }
+
+  $("btnPresetMicroCapital")?.addEventListener("click", applyMicroCapitalPreset);
+  $("btnPresetMicroCapitalRisk")?.addEventListener("click", applyMicroCapitalPreset);
+
   async function runScannerAction(applyWatchlist) {
     const btn = applyWatchlist ? $("btnApplyScanner") : $("btnRunScanner");
     if (btn) btn.disabled = true;
@@ -3594,6 +3637,7 @@ function bindEvents() {
       const preset = btn.dataset.preset || "";
       if (preset && $("setWatchlist")) {
         $("setWatchlist").value = preset;
+        markSettingsDirty(true);
         toast(`Preset "${btn.textContent.trim()}" diisi ke Watchlist. Klik Save All Settings untuk menerapkan.`, "info");
       }
     });
