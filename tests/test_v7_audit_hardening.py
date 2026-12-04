@@ -385,12 +385,27 @@ def test_api_v7_static_assets_no_resize_observer_on_canvas(tmp_path: Path):
         assert "btnThemeToggle" in html
         assert 'id="tab-portfolio"' in html
         assert 'id="tab-intelligence"' in html
-        assert "/static/sentinel.js?v=8.1" in html
-        assert "/static/app.js?v=8.1" in html
-        assert "/static/styles.css?v=8.1" in html
+        assert "/static/sentinel.js?v=8.2" in html
+        assert "/static/crew_anim.js?v=8.2" in html
+        assert "/static/app.js?v=8.2" in html
+        assert "/static/styles.css?v=8.2" in html
         assert "9 STRATEGIES READY" in html
         assert 'id="btnPresetMicroCapital"' in html
         assert 'id="btnPresetMicroCapitalRisk"' in html
+        crew_js = client.get("/static/crew_anim.js?v=8.2")
+        assert crew_js.status_code == 200
+        for sid in (
+            "TREND_RIDER",
+            "DIP_HUNTER",
+            "BREAKOUT_MOMENTUM",
+            "DERIVATIVES_CONTRARIAN",
+            "COMPRESSION_BREAKOUT",
+            "MTF_CONFLUENCE",
+            "RELATIVE_ALPHA",
+            "ORDERFLOW_OBI",
+            "POST_MACRO_DRIFT",
+        ):
+            assert sid in crew_js.text
 
     sentinel_src = Path("web/static/sentinel.js").read_text(encoding="utf-8")
     assert "ResizeObserver" not in sentinel_src

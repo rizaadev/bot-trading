@@ -2272,21 +2272,109 @@ html, body {
 }
 
 .crew-card {
+  position: relative;
+  overflow: hidden;
   background: var(--bg-void);
   border: 1px solid var(--border-hairline);
   border-radius: var(--r-ctrl);
   padding: 11px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
+  cursor: pointer;
+  transition: border-color 0.24s ease, box-shadow 0.24s ease, transform 0.2s ease, opacity 0.24s ease;
+  --crew-speed: 1;
+}
+
+.crew-card:hover {
+  border-color: var(--accent-border);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+}
+
+.crew-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.crew-card.is-watching {
+  border-color: var(--tech-border);
+  box-shadow: inset 0 0 0 1px var(--tech-soft);
+  --crew-speed: 0.78;
+}
+
+.crew-card.is-holding {
+  border-color: var(--pos-border);
+  box-shadow: 0 0 0 1px var(--pos-soft), 0 6px 20px rgba(22, 199, 132, 0.10);
+  --crew-speed: 0.58;
+}
+
+.crew-card.is-throttled {
+  border-color: var(--accent-border);
+  --crew-speed: 1.8;
+}
+
+.crew-card.is-paused {
+  opacity: 0.56;
+  border-style: dashed;
+  border-color: var(--neg-border);
+  --crew-speed: 4;
 }
 
 .crew-card-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 10px;
+}
+
+.crew-avatar-wrap {
+  flex-shrink: 0;
+}
+
+.crew-unit-stage {
+  width: 54px;
+  height: 54px;
+  border-radius: var(--r-ctrl);
+  background: var(--bg-pane);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.24s ease, box-shadow 0.24s ease, color 0.24s ease;
+}
+
+.crew-card:hover .crew-unit-stage,
+.crew-card.is-watching .crew-unit-stage {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 14px rgba(229, 169, 60, 0.14);
+}
+
+.crew-card.is-holding .crew-unit-stage {
+  border-color: var(--pos-border);
+  box-shadow: 0 0 16px rgba(22, 199, 132, 0.22);
+}
+
+.crew-id-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.crew-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.crew-code {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  border: 1px solid var(--border-hairline);
 }
 
 .crew-name {
@@ -2298,6 +2386,76 @@ html, body {
 .crew-role {
   font-size: 10.5px;
   color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.crew-mood-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ink-secondary);
+  margin-top: 2px;
+}
+
+.crew-status-stamp {
+  align-self: flex-start;
+  flex-shrink: 0;
+}
+
+.crew-callout {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  z-index: 3;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-card);
+  pointer-events: none;
+  animation: crewCalloutPop 0.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.crew-scan-sweep {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 30%, rgba(229, 169, 60, 0.14) 50%, transparent 70%);
+  transform: translateX(-110%);
+  pointer-events: none;
+}
+
+.crew-card.is-sweeping .crew-scan-sweep {
+  animation: crewSweepAcross 0.85s ease-out 1;
+}
+
+.crew-card.is-tick-up {
+  border-color: var(--pos);
+  box-shadow: 0 0 18px rgba(22, 199, 132, 0.22);
+}
+
+.crew-card.is-tick-down {
+  border-color: var(--neg);
+  box-shadow: 0 0 18px rgba(234, 67, 89, 0.22);
+}
+
+.crew-card.is-burst-pos {
+  animation: crewBurstPos 0.9s ease-out 1;
+}
+
+.crew-card.is-burst-neg {
+  animation: crewBurstNeg 0.9s ease-out 1;
+}
+
+.crew-card.is-burst-scan {
+  animation: crewBurstScan 0.85s ease-out 1;
 }
 
 .crew-stats {
@@ -2463,13 +2621,299 @@ html, body {
 
 .crew-live-led {
   display: inline-block;
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 1px;
+  background: var(--tech);
+  flex-shrink: 0;
+  animation: crewLedPulse calc(2.1s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+
+.crew-card.is-holding .crew-live-led {
   background: var(--pos);
-  margin-right: 5px;
-  vertical-align: middle;
-  animation: crewLedPulse 1.8s ease-in-out infinite;
+}
+
+.crew-card.is-watching .crew-live-led {
+  background: var(--accent);
+}
+
+.crew-card.is-throttled .crew-live-led {
+  background: var(--accent);
+}
+
+.crew-card.is-paused .crew-live-led {
+  background: var(--neg);
+  animation: none;
+  opacity: 0.5;
+}
+
+/* ==================== LIVING MULTI-STRATEGY CREW SVG KINETICS ==================== */
+@keyframes crewSweepAcross {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(115%); }
+}
+
+@keyframes crewCalloutPop {
+  from { opacity: 0; transform: translateY(4px) scale(0.94); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes crewBurstPos {
+  0% { box-shadow: 0 0 0 0 rgba(22, 199, 132, 0.55); border-color: var(--pos); }
+  100% { box-shadow: 0 0 0 12px rgba(22, 199, 132, 0); }
+}
+
+@keyframes crewBurstNeg {
+  0% { box-shadow: 0 0 0 0 rgba(234, 67, 89, 0.55); border-color: var(--neg); }
+  100% { box-shadow: 0 0 0 12px rgba(234, 67, 89, 0); }
+}
+
+@keyframes crewBurstScan {
+  0% { box-shadow: 0 0 0 0 rgba(229, 169, 60, 0.5); border-color: var(--accent); }
+  100% { box-shadow: 0 0 0 12px rgba(229, 169, 60, 0); }
+}
+
+@keyframes cuSpinCw {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes cuSpinCcw {
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes cuFloatThrust {
+  0%, 100% { transform: translateY(1.5px); }
+  50% { transform: translateY(-2.5px); }
+}
+
+@keyframes cuThrustFlare {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 0.95; transform: scale(1.12); }
+}
+
+@keyframes cuChevFlow {
+  0%, 100% { opacity: 0.25; transform: translateY(2px); }
+  50% { opacity: 1; transform: translateY(-2px); }
+}
+
+@keyframes cuDipSwing {
+  0%, 100% { transform: rotate(-11deg); }
+  50% { transform: rotate(11deg); }
+}
+
+@keyframes cuSonarExpand {
+  0% { transform: scale(0.55); opacity: 0.9; }
+  100% { transform: scale(1.75); opacity: 0; }
+}
+
+@keyframes cuGateBreathL {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(-2.5px); }
+}
+
+@keyframes cuGateBreathR {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(2.5px); }
+}
+
+@keyframes cuBoltPulse {
+  0%, 100% { transform: scale(0.95); opacity: 0.85; }
+  45% { transform: scale(1.08); opacity: 1; }
+}
+
+@keyframes cuShockWave {
+  0% { transform: scale(0.7); opacity: 0.7; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+
+@keyframes cuPistonTop {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(3px); }
+}
+
+@keyframes cuPistonBot {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes cuPrismFlip {
+  0%, 100% { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(180deg) scale(0.88); }
+}
+
+@keyframes cuSqueezeCoil {
+  0%, 100% { transform: scale(0.82); opacity: 0.72; }
+  65% { transform: scale(1.08); opacity: 1; }
+}
+
+@keyframes cuCoreCharge {
+  0%, 100% { transform: scale(0.75); opacity: 0.65; }
+  65% { transform: scale(1.3); opacity: 1; }
+}
+
+@keyframes cuObiBar {
+  0%, 100% { transform: scaleY(0.55); }
+  45% { transform: scaleY(1.08); }
+  75% { transform: scaleY(0.78); }
+}
+
+@keyframes cuObiNeedle {
+  0%, 100% { transform: rotate(-16deg); }
+  50% { transform: rotate(16deg); }
+}
+
+@keyframes cuMacroWave {
+  0%, 100% { opacity: 0.25; transform: translateY(1px); }
+  50% { opacity: 1; transform: translateY(-2px); }
+}
+
+@keyframes cuZzzFloat {
+  0% { opacity: 0; transform: translate(0, 3px); }
+  40% { opacity: 0.9; }
+  100% { opacity: 0; transform: translate(3px, -5px); }
+}
+
+.crew-unit-svg .cu-aura {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuCoreCharge calc(2.8s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+
+.cu-trend-craft {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuFloatThrust calc(2.2s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+.cu-thruster {
+  transform-box: fill-box;
+  transform-origin: 100% 0%;
+  animation: cuThrustFlare calc(0.95s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+.cu-chev-1 { animation: cuChevFlow calc(1.5s * var(--crew-speed, 1)) ease-in-out infinite; }
+.cu-chev-2 { animation: cuChevFlow calc(1.5s * var(--crew-speed, 1)) ease-in-out 0.35s infinite; }
+
+.cu-dip-arm {
+  transform-box: view-box;
+  transform-origin: 32px 10px;
+  animation: cuDipSwing calc(3.2s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+.cu-sonar-ring {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuSonarExpand calc(2.4s * var(--crew-speed, 1)) ease-out infinite;
+}
+
+.cu-gate-l { animation: cuGateBreathL calc(2.0s * var(--crew-speed, 1)) ease-in-out infinite; }
+.cu-gate-r { animation: cuGateBreathR calc(2.0s * var(--crew-speed, 1)) ease-in-out infinite; }
+.cu-brk-bolt {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuBoltPulse calc(1.35s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+.cu-shock-ring {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuShockWave calc(2.1s * var(--crew-speed, 1)) ease-out infinite;
+}
+
+.cu-piston-t { animation: cuPistonTop calc(2.3s * var(--crew-speed, 1)) ease-in-out infinite; }
+.cu-piston-b { animation: cuPistonBot calc(2.3s * var(--crew-speed, 1)) ease-in-out infinite; }
+.cu-contra-prism {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuPrismFlip calc(5.2s * var(--crew-speed, 1)) cubic-bezier(0.65, 0, 0.35, 1) infinite;
+}
+.cu-flux-arc {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCw calc(6.5s * var(--crew-speed, 1)) linear infinite;
+}
+
+.cu-sqz-inner {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuSqueezeCoil calc(2.4s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+.cu-sqz-core {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuCoreCharge calc(1.4s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+.cu-sqz-sparks {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCw calc(9s * var(--crew-speed, 1)) linear infinite;
+}
+
+.cu-mtf-ring-1 {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCw calc(9s * var(--crew-speed, 1)) linear infinite;
+}
+.cu-mtf-ring-2 {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCcw calc(6s * var(--crew-speed, 1)) linear infinite;
+}
+.cu-mtf-laser {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuCoreCharge calc(1.6s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+
+.cu-rel-sat {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCw calc(3.6s * var(--crew-speed, 1)) linear infinite;
+}
+.cu-rel-sat-slow {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCcw calc(7.4s * var(--crew-speed, 1)) linear infinite;
+}
+
+.cu-obi-bars rect {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+.cu-obi-b1 { animation: cuObiBar calc(1.25s * var(--crew-speed, 1)) ease-in-out infinite; }
+.cu-obi-b2 { animation: cuObiBar calc(1.05s * var(--crew-speed, 1)) ease-in-out 0.25s infinite; }
+.cu-obi-a1 { animation: cuObiBar calc(1.15s * var(--crew-speed, 1)) ease-in-out 0.45s infinite; }
+.cu-obi-a2 { animation: cuObiBar calc(1.35s * var(--crew-speed, 1)) ease-in-out 0.15s infinite; }
+.cu-obi-needle {
+  transform-box: view-box;
+  transform-origin: 32px 49px;
+  animation: cuObiNeedle calc(2.4s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+
+.cu-macro-hand {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+  animation: cuSpinCw calc(6s * var(--crew-speed, 1)) steps(12, end) infinite;
+}
+.cu-macro-pulse {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cuSonarExpand calc(2.6s * var(--crew-speed, 1)) ease-out infinite;
+}
+.cu-macro-wave {
+  animation: cuMacroWave calc(1.8s * var(--crew-speed, 1)) ease-in-out infinite;
+}
+
+/* Sleeping / Paused Lockdown mode stops mechanics and shows Zzz badge */
+.crew-card.is-paused .crew-unit-svg > g:not(.cu-sleep-badge):not(.cu-grid),
+.crew-card.is-paused .crew-unit-svg > circle:not(.cu-aura) {
+  animation-play-state: paused !important;
+  opacity: 0.42;
+}
+.crew-card.is-paused .cu-sleep-badge {
+  opacity: 1;
+}
+.crew-card.is-paused .cu-zzz {
+  animation: cuZzzFloat 2.2s ease-out infinite;
+}
+.crew-card.is-paused .cu-zzz-2 {
+  animation-delay: 0.7s;
 }
 
 /* 3. Interactive Correlation & Signal Network Graph */

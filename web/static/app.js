@@ -882,7 +882,7 @@ function renderQuantTelemetry(qt) {
       .join("");
   }
 
-  // 3. Multi-Strategy Crew Cards
+  // 3. Living Multi-Strategy Crew Units (9 animated cybernetic operatives)
   const crewEl = $("strategyCrewGrid");
   if (crewEl && Array.isArray(qt.strategy_crew)) {
     const activeCnt = qt.strategy_crew.filter((c) => c.status === "ACTIVE").length;
@@ -890,40 +890,61 @@ function renderQuantTelemetry(qt) {
       $("crewActiveBadge").textContent = `${activeCnt}/${qt.strategy_crew.length} CREW ACTIVE`;
       $("crewActiveBadge").className = `stamp ${activeCnt === qt.strategy_crew.length ? "stamp-pos" : "stamp-warn"}`;
     }
-    crewEl.innerHTML = qt.strategy_crew
-      .map((c) => {
-        const stCls = c.status === "ACTIVE" ? "stamp-pos" : c.status === "THROTTLED" ? "stamp-warn" : "stamp-neg";
-        const pnlCls = Number(c.total_pnl || 0) >= 0 ? "text-pos" : "text-neg";
-        const tags =
-          (c.holding_symbols && c.holding_symbols.length
-            ? `HOLD: ${c.holding_symbols.join(", ")}`
-            : c.watching_symbols && c.watching_symbols.length
-            ? `WATCH: ${c.watching_symbols.join(", ")}`
-            : "SCANNING");
-        const isHolding = Number(c.open_positions || 0) > 0;
-        const holdLed = isHolding ? `<i class="crew-live-led" aria-hidden="true"></i>` : "";
-        return `
-          <div class="crew-card ${isHolding ? "is-holding" : ""}">
-            <div class="crew-card-top">
-              <div>
-                <div class="crew-name mono">${holdLed}${escapeHtml(c.name)}</div>
-                <div class="crew-role">${escapeHtml(c.role)}</div>
+    if (window.OctaviqCrewAnim) {
+      window.OctaviqCrewAnim.renderInto(crewEl, qt.strategy_crew, {
+        escapeHtml,
+        fmtUsd,
+        onInspect: (crewObj) => {
+          if (window.AegisAudio) window.AegisAudio.play("ping");
+          if (state.sentinel) {
+            state.sentinel.triggerActivity("AI_VALIDATING", {
+              symbol: (crewObj.holding_symbols && crewObj.holding_symbols[0]) || (crewObj.watching_symbols && crewObj.watching_symbols[0]) || "",
+              note: `${crewObj.name} · ${crewObj.status}`,
+              targetSelector: "#crewPipelinePane",
+            });
+          }
+          toast(
+            `${crewObj.name} [${crewObj.status}] — Sleeve ${crewObj.sleeve_weight_pct}% · SL×${crewObj.sl_mult_factor} · TP×${crewObj.tp_mult_factor} · ${crewObj.health_note || crewObj.role}`,
+            crewObj.status === "PAUSED" ? "err" : "info"
+          );
+        },
+      });
+    } else {
+      crewEl.innerHTML = qt.strategy_crew
+        .map((c) => {
+          const stCls = c.status === "ACTIVE" ? "stamp-pos" : c.status === "THROTTLED" ? "stamp-warn" : "stamp-neg";
+          const pnlCls = Number(c.total_pnl || 0) >= 0 ? "text-pos" : "text-neg";
+          const tags =
+            (c.holding_symbols && c.holding_symbols.length
+              ? `HOLD: ${c.holding_symbols.join(", ")}`
+              : c.watching_symbols && c.watching_symbols.length
+              ? `WATCH: ${c.watching_symbols.join(", ")}`
+              : "SCANNING");
+          const isHolding = Number(c.open_positions || 0) > 0;
+          const holdLed = isHolding ? `<i class="crew-live-led" aria-hidden="true"></i>` : "";
+          return `
+            <div class="crew-card ${isHolding ? "is-holding" : ""}">
+              <div class="crew-card-top">
+                <div>
+                  <div class="crew-name mono">${holdLed}${escapeHtml(c.name)}</div>
+                  <div class="crew-role">${escapeHtml(c.role)}</div>
+                </div>
+                <span class="stamp ${stCls}">${escapeHtml(c.status)}</span>
               </div>
-              <span class="stamp ${stCls}">${escapeHtml(c.status)}</span>
+              <div class="crew-stats mono">
+                <div class="crew-stat-cell"><span>SLEEVE</span><strong>${c.sleeve_weight_pct}%</strong></div>
+                <div class="crew-stat-cell"><span>WIN RATE</span><strong>${Number(c.win_rate_pct || 0).toFixed(0)}%</strong></div>
+                <div class="crew-stat-cell"><span>REALIZED</span><strong class="${pnlCls}">${Number(c.total_pnl || 0) >= 0 ? "+" : ""}${fmtUsd(c.total_pnl)}</strong></div>
+              </div>
+              <div class="crew-foot mono">
+                <span>${c.trades} TRADES · SL×${c.sl_mult_factor ?? 1} TP×${c.tp_mult_factor ?? 1}</span>
+                <span class="text-accent">${escapeHtml(tags)}</span>
+              </div>
             </div>
-            <div class="crew-stats mono">
-              <div class="crew-stat-cell"><span>SLEEVE</span><strong>${c.sleeve_weight_pct}%</strong></div>
-              <div class="crew-stat-cell"><span>WIN RATE</span><strong>${Number(c.win_rate_pct || 0).toFixed(0)}%</strong></div>
-              <div class="crew-stat-cell"><span>REALIZED</span><strong class="${pnlCls}">${Number(c.total_pnl || 0) >= 0 ? "+" : ""}${fmtUsd(c.total_pnl)}</strong></div>
-            </div>
-            <div class="crew-foot mono">
-              <span>${c.trades} TRADES · SL×${c.sl_mult_factor ?? 1} TP×${c.tp_mult_factor ?? 1}</span>
-              <span class="text-accent">${escapeHtml(tags)}</span>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
+          `;
+        })
+        .join("");
+    }
   }
 
   // 4. Equity Milestones & Drawdown Safety Buffer
@@ -1135,6 +1156,9 @@ function renderCorrelationNetworkGraph(corr) {
 function setPipelineScanningPulse(active) {
   $("pipelineStripGrid")?.classList.toggle("is-pulsing", Boolean(active));
   $("decisionFunnelBar")?.classList.toggle("is-pulsing", Boolean(active));
+  if (active && window.OctaviqCrewAnim) {
+    window.OctaviqCrewAnim.triggerCycleSweep();
+  }
 }
 
 function flashPipelineResult(qt) {
@@ -2761,6 +2785,9 @@ function connectWebSocket() {
             $("sentinelTickRate").textContent = String(state.sentinel.getTicksPerMinute());
           }
         }
+        if (window.OctaviqCrewAnim) {
+          window.OctaviqCrewAnim.pulseForTick(symbol, dir);
+        }
         const nowMs = Date.now();
         if (!state.lastTapeAt[symbol] || nowMs - state.lastTapeAt[symbol] >= 3500) {
           state.lastTapeAt[symbol] = nowMs;
@@ -2814,17 +2841,27 @@ function connectWebSocket() {
           const blkEv = evs.find((e) =>
             ["VETTING_BLOCKED", "EV_GATE_BLOCKED", "AI_VETOED", "CORRELATION_GUARD_BLOCKED"].includes(e.action)
           );
-          if (actEv && state.sentinel) {
+          if (actEv) {
             const isNeg = actEv.action === "STOP_LOSS" || actEv.action === "SHORT_OPENED";
             const evTxt = actEv.ev_net_pct != null ? ` EV ${actEv.ev_net_pct >= 0 ? "+" : ""}${actEv.ev_net_pct}%` : "";
             const note = `${actEv.strategy_id || actEv.symbol}${evTxt}`;
-            state.sentinel.triggerActivity("EXECUTING", {
-              symbol: actEv.symbol,
-              sentiment: isNeg ? "neg" : "pos",
-              note,
-              targetSelector: "#crewPipelinePane",
-            });
-            if (window.AegisAudio) window.AegisAudio.play(isNeg ? "alert" : "approve");
+            if (window.OctaviqCrewAnim && actEv.strategy_id) {
+              window.OctaviqCrewAnim.triggerReaction(
+                actEv.strategy_id,
+                actEv.action === "STOP_LOSS" ? "neg" : "pos",
+                `${actEv.action}: ${actEv.symbol}`,
+                4000
+              );
+            }
+            if (state.sentinel) {
+              state.sentinel.triggerActivity("EXECUTING", {
+                symbol: actEv.symbol,
+                sentiment: isNeg ? "neg" : "pos",
+                note,
+                targetSelector: "#crewPipelinePane",
+              });
+              if (window.AegisAudio) window.AegisAudio.play(isNeg ? "alert" : "approve");
+            }
           } else if (blkEv && state.sentinel) {
             state.sentinel.triggerActivity("SCANNING", {
               symbol: blkEv.symbol,
@@ -2839,8 +2876,17 @@ function connectWebSocket() {
           setPipelineScanningPulse(false);
           const dec = msg.data?.validation?.decision || "DONE";
           const tone = dec === "APPROVE" ? "pos" : dec === "VETO" ? "neg" : "accent";
+          const crewSid = msg.data?.crew_selection?.strategy_id;
+          if (window.OctaviqCrewAnim && crewSid) {
+            window.OctaviqCrewAnim.triggerReaction(
+              crewSid,
+              dec === "VETO" ? "neg" : dec === "APPROVE" ? "pos" : "scan",
+              `AI ${dec}: ${msg.data?.symbol || ""}`,
+              3600
+            );
+          }
           if (state.sentinel) {
-            const crewTag = msg.data?.crew_selection?.strategy_id || msg.data?.symbol || "";
+            const crewTag = crewSid || msg.data?.symbol || "";
             state.sentinel.triggerActivity(dec === "VETO" ? "SCANNING" : "EXECUTING", {
               symbol: msg.data?.symbol,
               sentiment: tone,
@@ -2853,6 +2899,15 @@ function connectWebSocket() {
         } else if (msg.type === "position_closed") {
           const pnl = Number(msg.data?.trade?.realized_pnl || 0);
           const closedSym = msg.data?.symbol || msg.data?.trade?.symbol || "";
+          const closedSid = msg.data?.trade?.strategy_id;
+          if (window.OctaviqCrewAnim && closedSid) {
+            window.OctaviqCrewAnim.triggerReaction(
+              closedSid,
+              pnl >= 0 ? "pos" : "neg",
+              `${closedSym} ${pnl >= 0 ? "+" : ""}${fmtUsd(pnl)}`,
+              4200
+            );
+          }
           if (state.sentinel) {
             state.sentinel.triggerActivity("EXECUTING", { symbol: closedSym, sentiment: pnl >= 0 ? "pos" : "neg" });
           }
