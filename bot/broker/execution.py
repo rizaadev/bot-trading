@@ -259,8 +259,13 @@ class ExecutionBroker:
         if self._injected_client is not None:
             return self._injected_client
 
-        default_type = "future" if self.market_type == "futures" else "spot"
         use_live = (self.mode == "EXCHANGE_LIVE") and not force_testnet
+        target_ex = self.live_exchange if use_live else self.testnet_exchange
+        default_type = (
+            ("swap" if target_ex == "bybit" else "future")
+            if self.market_type == "futures"
+            else "spot"
+        )
         if use_live:
             if not self.live_trading_armed:
                 raise RuntimeError("SAFETY ABORT: LIVE_TRADING_ARMED tidak aktif di .env.")
@@ -270,15 +275,25 @@ class ExecutionBroker:
                 )
             if self._client is None:
                 exchange_cls = getattr(ccxt, self.live_exchange)
-                self._client = exchange_cls(
+                live_client = exchange_cls(
                     {
                         "apiKey": self.live_api_key,
                         "secret": self.live_api_secret,
                         "enableRateLimit": True,
                         "timeout": 15000,
-                        "options": {"defaultType": default_type},
+                        "options": {
+                            "defaultType": default_type,
+                            "adjustForTimeDifference": True,
+                            "recvWindow": 10000,
+                        },
                     }
                 )
+                try:
+                    if hasattr(live_client, "load_time_difference"):
+                        live_client.load_time_difference()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Live load_time_difference skipped: %s", exc)
+                self._client = live_client
             return self._client
 
         if not (self.api_key and self.api_secret):
@@ -294,7 +309,11 @@ class ExecutionBroker:
                     "secret": self.api_secret,
                     "enableRateLimit": True,
                     "timeout": 15000,
-                    "options": {"defaultType": default_type},
+                    "options": {
+                        "defaultType": default_type,
+                        "adjustForTimeDifference": True,
+                        "recvWindow": 10000,
+                    },
                 }
             )
             client.set_sandbox_mode(True)
@@ -303,6 +322,11 @@ class ExecutionBroker:
                 raise RuntimeError(
                     f"SAFETY ABORT: Gagal memverifikasi URL sandbox/testnet untuk {self.testnet_exchange}: {api_urls}"
                 )
+            try:
+                if hasattr(client, "load_time_difference"):
+                    client.load_time_difference()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Testnet load_time_difference skipped: %s", exc)
             self._client = client
         return self._client
 

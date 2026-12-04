@@ -449,12 +449,31 @@ class ExchangeUserDataStream:
                 logger.debug("Binance listenKey keepalive failed: %s", exc)
 
     async def _consume_bybit_private(self) -> None:
+        is_testnet = self.execution_mode == "EXCHANGE_TESTNET"
         ws_url = (
             "wss://stream-testnet.bybit.com/v5/private"
-            if self.execution_mode == "EXCHANGE_TESTNET"
+            if is_testnet
             else "wss://stream.bybit.com/v5/private"
         )
-        expires = int((time.time() + 15) * 1000)
+        time_url = (
+            "https://api-testnet.bybit.com/v5/market/time"
+            if is_testnet
+            else "https://api.bybit.com/v5/market/time"
+        )
+        base_ms = int(time.time() * 1000)
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as http:
+                t_resp = await http.get(time_url)
+                if t_resp.status_code == 200:
+                    t_json = t_resp.json()
+                    base_ms = int(
+                        t_json.get("time")
+                        or (int((t_json.get("result") or {}).get("timeSecond") or 0) * 1000)
+                        or base_ms
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+        expires = base_ms + 20000
         sig_payload = f"GET/realtime{expires}".encode("utf-8")
         signature = hmac.new(self.api_secret.encode("utf-8"), sig_payload, hashlib.sha256).hexdigest()
 
