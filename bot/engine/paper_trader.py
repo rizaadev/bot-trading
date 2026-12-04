@@ -2131,7 +2131,22 @@ class PaperTradingEngine:
                 day_start_equity=usdt_total,
             )
         else:
-            self.db.update_account_state(cash=usdt_free if usdt_free > 0 else usdt_total)
+            open_margin_total = sum(
+                float(p.get("margin_used", 0.0) or 0.0)
+                for p in open_pos
+                if p.get("broker_mode") == self.broker.mode
+            )
+            # On Futures / Bybit UTA, walletBalance/free often includes reserved isolated margin;
+            # deduct open futures margin so equity = cash + positions_value never double-counts.
+            if (
+                self.broker.market_type == "futures"
+                and open_margin_total > 0.0
+                and abs(usdt_free - usdt_total) < max(1.0, open_margin_total * 0.25)
+            ):
+                synced_cash = max(0.0, usdt_total - open_margin_total)
+            else:
+                synced_cash = usdt_free if usdt_free > 0 else usdt_total
+            self.db.update_account_state(cash=synced_cash)
         return {
             "synced": True,
             "usdt_free": round(usdt_free, 2),

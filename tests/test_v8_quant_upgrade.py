@@ -796,6 +796,27 @@ def test_exchange_balance_sync_capital(tmp_path, monkeypatch):
         assert body["summary"]["initial_capital"] == 4321.5
         assert body["summary"]["exchange_account"]["connected"] is True
 
+        # Futures UTA open-position sync must subtract reserved margin to avoid equity double-counting
+        eng.broker.market_type = "futures"
+        eng.db.upsert_position(
+            symbol="BTC/USDT",
+            qty=0.02,
+            entry_price=50000.0,
+            stop_loss=48000.0,
+            take_profit=54000.0,
+            highest_price=50000.0,
+            atr_at_entry=800.0,
+            broker_mode="EXCHANGE_TESTNET",
+            side="LONG",
+            leverage=2,
+            margin_used=500.0,
+        )
+        eng.last_prices["BTC/USDT"] = 50000.0
+        res2 = client.post("/api/broker/sync-capital")
+        assert res2.status_code == 200
+        assert abs(res2.json()["summary"]["cash"] - (4321.5 - 500.0)) < 0.01
+        assert abs(res2.json()["summary"]["equity"] - 4321.5) < 0.05
+
 
 @pytest.mark.asyncio
 async def test_telegram_extended_commands_close_preset_macro_retrain(tmp_path):
