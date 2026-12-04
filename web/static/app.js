@@ -476,8 +476,9 @@ function resizeCharts() {
 function buildMonteCarloFanSvg(mc) {
   const fan = Array.isArray(mc?.percentile_fan) ? mc.percentile_fan : [];
   if (fan.length < 2) return "";
+  const samplePaths = Array.isArray(mc?.sample_paths) ? mc.sample_paths : [];
   const w = 680;
-  const h = 170;
+  const h = 188;
   const padL = 56;
   const padR = 16;
   const padT = 14;
@@ -485,7 +486,10 @@ function buildMonteCarloFanSvg(mc) {
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
-  const allVals = fan.flatMap((pt) => [pt.p05, pt.p25, pt.p50, pt.p75, pt.p95].map(Number)).filter(Number.isFinite);
+  const allVals = [
+    ...fan.flatMap((pt) => [pt.p05, pt.p25, pt.p50, pt.p75, pt.p95].map(Number)),
+    ...samplePaths.flat().map(Number),
+  ].filter(Number.isFinite);
   if (!allVals.length) return "";
   const initVal = Number(fan[0]?.p50 || allVals[0] || 10000);
   const minV = Math.min(...allVals, initVal) * 0.992;
@@ -507,6 +511,19 @@ function buildMonteCarloFanSvg(mc) {
   };
   const linePts = (key) => fan.map((pt, i) => `${sx(i).toFixed(1)},${sy(pt[key]).toFixed(1)}`).join(" ");
 
+  const trajHtml = samplePaths
+    .map((path, pIdx) => {
+      if (!Array.isArray(path) || path.length < 2) return "";
+      const pts = path
+        .map((v, i) => `${sx(Math.min(i, maxStep)).toFixed(1)},${sy(v).toFixed(1)}`)
+        .join(" ");
+      const endVal = Number(path[path.length - 1] ?? initVal);
+      const col = endVal >= initVal ? "var(--pos)" : "var(--neg)";
+      const delayMs = Math.min(480, pIdx * 18);
+      return `<polyline class="mc-traj-path" points="${pts}" stroke="${col}" opacity="0.22" style="animation-delay:${delayMs}ms;" />`;
+    })
+    .join("");
+
   const yInit = sy(initVal).toFixed(1);
   const yTop = sy(maxV).toFixed(1);
   const yMid = sy((maxV + minV) / 2).toFixed(1);
@@ -515,10 +532,11 @@ function buildMonteCarloFanSvg(mc) {
   return `
     <div class="mc-cone-wrap">
       <div class="mc-cone-head mono">
-        <span>FORWARD MONTE CARLO RUIN CONE (P05 · P25 · P50 · P75 · P95)</span>
-        <span>
+        <span>FORWARD MONTE CARLO RUIN CONE (${samplePaths.length ? `${samplePaths.length} REAL PATHS · ` : ""}P05–P95)</span>
+        <span class="mc-hover-readout">
           <span class="text-pos">P50 ${fmtUsd(mc.median_final_equity)}</span> ·
-          <span class="text-neg">P05 ${fmtUsd(mc.p05_final_equity)}</span>
+          <span class="text-neg">P05 ${fmtUsd(mc.p05_final_equity)}</span> ·
+          <span class="text-muted">Hover grafik untuk inspeksi</span>
         </span>
       </div>
       <svg class="mc-cone-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Monte Carlo Ruin Cone">
@@ -526,11 +544,16 @@ function buildMonteCarloFanSvg(mc) {
         <line x1="${padL}" y1="${yMid}" x2="${w - padR}" y2="${yMid}" stroke="var(--border-hairline)" stroke-width="1" />
         <line x1="${padL}" y1="${yBot}" x2="${w - padR}" y2="${yBot}" stroke="var(--border-hairline)" stroke-width="1" />
         <line x1="${padL}" y1="${yInit}" x2="${w - padR}" y2="${yInit}" stroke="var(--accent)" stroke-dasharray="4 3" stroke-width="1" opacity="0.7" />
-        <polygon points="${polyBand("p95", "p05")}" fill="var(--tech)" opacity="0.13" />
-        <polygon points="${polyBand("p75", "p25")}" fill="var(--pos)" opacity="0.18" />
-        <polyline points="${linePts("p95")}" fill="none" stroke="var(--pos)" stroke-width="1" opacity="0.55" />
-        <polyline points="${linePts("p05")}" fill="none" stroke="var(--neg)" stroke-width="1.2" opacity="0.8" />
-        <polyline points="${linePts("p50")}" fill="none" stroke="var(--pos)" stroke-width="2" />
+        <polygon points="${polyBand("p95", "p05")}" fill="var(--tech)" opacity="0.11" />
+        <polygon points="${polyBand("p75", "p25")}" fill="var(--pos)" opacity="0.16" />
+        ${trajHtml}
+        <polyline points="${linePts("p95")}" fill="none" stroke="var(--pos)" stroke-width="1" opacity="0.6" />
+        <polyline points="${linePts("p05")}" fill="none" stroke="var(--neg)" stroke-width="1.25" opacity="0.85" />
+        <polyline points="${linePts("p50")}" fill="none" stroke="var(--pos)" stroke-width="2.1" />
+        <line class="mc-crosshair-line hidden" x1="${padL}" y1="${padT}" x2="${padL}" y2="${h - padB}" />
+        <circle class="mc-hover-dot mc-dot-p95 hidden" cx="0" cy="0" r="3" fill="var(--pos)" />
+        <circle class="mc-hover-dot mc-dot-p50 hidden" cx="0" cy="0" r="3.6" fill="var(--accent)" />
+        <circle class="mc-hover-dot mc-dot-p05 hidden" cx="0" cy="0" r="3" fill="var(--neg)" />
         <text x="${padL - 5}" y="${Number(yTop) + 4}" text-anchor="end" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">${fmtCompactUsd(maxV)}</text>
         <text x="${padL - 5}" y="${Number(yMid) + 4}" text-anchor="end" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">${fmtCompactUsd((maxV + minV) / 2)}</text>
         <text x="${padL - 5}" y="${Number(yBot) + 3}" text-anchor="end" fill="var(--ink-muted)" font-size="9.5" font-family="var(--font-mono)">${fmtCompactUsd(minV)}</text>
@@ -539,6 +562,72 @@ function buildMonteCarloFanSvg(mc) {
       </svg>
     </div>
   `;
+}
+
+function attachMonteCarloHover(containerEl, mc) {
+  const fan = Array.isArray(mc?.percentile_fan) ? mc.percentile_fan : [];
+  const svg = containerEl?.querySelector(".mc-cone-svg");
+  const readout = containerEl?.querySelector(".mc-hover-readout");
+  if (!svg || !readout || fan.length < 2) return;
+
+  const samplePaths = Array.isArray(mc?.sample_paths) ? mc.sample_paths : [];
+  const w = 680;
+  const h = 188;
+  const padL = 56;
+  const padR = 16;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const allVals = [
+    ...fan.flatMap((pt) => [pt.p05, pt.p25, pt.p50, pt.p75, pt.p95].map(Number)),
+    ...samplePaths.flat().map(Number),
+  ].filter(Number.isFinite);
+  const initVal = Number(fan[0]?.p50 || allVals[0] || 10000);
+  const minV = Math.min(...allVals, initVal) * 0.992;
+  const maxV = Math.max(...allVals, initVal) * 1.008;
+  const spanV = Math.max(1e-6, maxV - minV);
+  const maxStep = Math.max(1, fan.length - 1);
+  const sx = (i) => padL + (i / maxStep) * plotW;
+  const sy = (v) => padT + plotH - ((Number(v) - minV) / spanV) * plotH;
+
+  const line = svg.querySelector(".mc-crosshair-line");
+  const d95 = svg.querySelector(".mc-dot-p95");
+  const d50 = svg.querySelector(".mc-dot-p50");
+  const d05 = svg.querySelector(".mc-dot-p05");
+  const defaultHtml = readout.innerHTML;
+
+  svg.addEventListener("mousemove", (ev) => {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const svgX = ((ev.clientX - rect.left) / rect.width) * w;
+    const rel = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+    const idx = Math.round(rel * maxStep);
+    const pt = fan[idx];
+    if (!pt) return;
+    const xPos = sx(idx).toFixed(1);
+    line?.setAttribute("x1", xPos);
+    line?.setAttribute("x2", xPos);
+    line?.classList.remove("hidden");
+    d95?.setAttribute("cx", xPos);
+    d95?.setAttribute("cy", sy(pt.p95).toFixed(1));
+    d95?.classList.remove("hidden");
+    d50?.setAttribute("cx", xPos);
+    d50?.setAttribute("cy", sy(pt.p50).toFixed(1));
+    d50?.classList.remove("hidden");
+    d05?.setAttribute("cx", xPos);
+    d05?.setAttribute("cy", sy(pt.p05).toFixed(1));
+    d05?.classList.remove("hidden");
+    readout.innerHTML = `<span class="text-accent">T+${pt.step}</span> · <span class="text-pos">P95 ${fmtUsd(pt.p95)}</span> · <strong>P50 ${fmtUsd(pt.p50)}</strong> · <span class="text-neg">P05 ${fmtUsd(pt.p05)}</span>`;
+  });
+
+  svg.addEventListener("mouseleave", () => {
+    line?.classList.add("hidden");
+    d95?.classList.add("hidden");
+    d50?.classList.add("hidden");
+    d05?.classList.add("hidden");
+    readout.innerHTML = defaultHtml;
+  });
 }
 
 function renderMonteCarloGrid(containerEl, mc, badgeEl = null) {
@@ -587,6 +676,7 @@ function renderMonteCarloGrid(containerEl, mc, badgeEl = null) {
     </div>
     ${buildMonteCarloFanSvg(mc)}
   `;
+  attachMonteCarloHover(containerEl, mc);
 }
 
 function renderMiniOrderBook(ob, scan = null) {
@@ -772,11 +862,13 @@ function renderQuantTelemetry(qt) {
             : c.watching_symbols && c.watching_symbols.length
             ? `WATCH: ${c.watching_symbols.join(", ")}`
             : "SCANNING");
+        const isHolding = Number(c.open_positions || 0) > 0;
+        const holdLed = isHolding ? `<i class="crew-live-led" aria-hidden="true"></i>` : "";
         return `
-          <div class="crew-card">
+          <div class="crew-card ${isHolding ? "is-holding" : ""}">
             <div class="crew-card-top">
               <div>
-                <div class="crew-name mono">${escapeHtml(c.name)}</div>
+                <div class="crew-name mono">${holdLed}${escapeHtml(c.name)}</div>
                 <div class="crew-role">${escapeHtml(c.role)}</div>
               </div>
               <span class="stamp ${stCls}">${escapeHtml(c.status)}</span>
@@ -837,7 +929,219 @@ function renderQuantTelemetry(qt) {
   }
 }
 
+function renderCorrelationNetworkGraph(corr) {
+  const wrap = $("liveCorrGraphWrap");
+  if (!wrap) return;
+  if (!corr || !corr.available || !corr.symbols?.length || corr.symbols.length < 2) {
+    wrap.innerHTML = `<div class="empty-box">Minimal 2 koin watchlist diperlukan untuk peta jaringan korelasi &amp; sinyal.</div>`;
+    return;
+  }
+
+  const syms = corr.symbols;
+  const mat = corr.matrix || [];
+  const warnThr = Number(corr.warn_threshold || 0.85);
+  const n = syms.length;
+  const w = 640;
+  const h = 268;
+  const cx = w / 2;
+  const cy = h / 2;
+  const rx = Math.min(220, 120 + n * 16);
+  const ry = Math.min(96, 68 + n * 5);
+
+  const scanMap = {};
+  for (const sc of state.summary?.latest_scans || []) {
+    if (sc?.symbol) scanMap[sc.symbol] = sc;
+  }
+  const openPosSet = new Set((state.summary?.positions || []).map((p) => p.symbol));
+
+  // Equilibrium radial layout gently pulled closer for strongly correlated pairs
+  const nodes = syms.map((sym, i) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * i) / n;
+    return {
+      idx: i,
+      sym,
+      short: sym.replace("/USDT", ""),
+      x: cx + Math.cos(angle) * rx,
+      y: cy + Math.sin(angle) * ry,
+      scan: scanMap[sym] || null,
+      isOpen: openPosSet.has(sym),
+    };
+  });
+
+  // 12 lightweight deterministic spring-attraction iterations (no continuous 60fps loop!)
+  for (let step = 0; step < 12; step++) {
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const rVal = Number(mat[i]?.[j] || 0);
+        const dx = nodes[j].x - nodes[i].x;
+        const dy = nodes[j].y - nodes[i].y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const targetDist = Math.max(92, (1.15 - Math.abs(rVal) * 0.52) * 195);
+        const force = ((dist - targetDist) / dist) * 0.035;
+        nodes[i].x = Math.max(76, Math.min(w - 76, nodes[i].x + dx * force));
+        nodes[i].y = Math.max(46, Math.min(h - 46, nodes[i].y + dy * force));
+        nodes[j].x = Math.max(76, Math.min(w - 76, nodes[j].x - dx * force));
+        nodes[j].y = Math.max(46, Math.min(h - 46, nodes[j].y - dy * force));
+      }
+    }
+  }
+
+  const edgesHtml = [];
+  const pillsHtml = [];
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const rVal = Number(mat[i]?.[j] || 0);
+      const absR = Math.abs(rVal);
+      const isWarn = absR >= warnThr;
+      const stroke = isWarn ? "var(--neg)" : absR >= 0.6 ? "var(--tech)" : "var(--pos)";
+      const strokeW = (1.1 + absR * 2.6).toFixed(2);
+      const op = (0.32 + absR * 0.58).toFixed(2);
+      const mx = ((nodes[i].x + nodes[j].x) / 2).toFixed(1);
+      const my = ((nodes[i].y + nodes[j].y) / 2).toFixed(1);
+      edgesHtml.push(
+        `<line class="corr-edge ${isWarn ? "is-warn-edge" : ""}" data-pair="${i}-${j}" x1="${nodes[i].x.toFixed(1)}" y1="${nodes[i].y.toFixed(1)}" x2="${nodes[j].x.toFixed(1)}" y2="${nodes[j].y.toFixed(1)}" stroke="${stroke}" stroke-width="${strokeW}" opacity="${op}" />`
+      );
+      pillsHtml.push(
+        `<g class="corr-edge-pill" data-pair="${i}-${j}">
+          <rect x="${(Number(mx) - 17).toFixed(1)}" y="${(Number(my) - 8).toFixed(1)}" width="34" height="16" rx="3" fill="var(--bg-pane)" stroke="${stroke}" stroke-width="0.9" />
+          <text x="${mx}" y="${(Number(my) + 3.2).toFixed(1)}" text-anchor="middle" fill="${isWarn ? "var(--neg)" : "var(--ink-secondary)"}" font-size="9" font-weight="600" font-family="var(--font-mono)">${rVal.toFixed(2)}</text>
+        </g>`
+      );
+    }
+  }
+
+  const nodesHtml = nodes
+    .map((nd) => {
+      const sig = String(nd.scan?.signal || "HOLD").toUpperCase();
+      const ringColor = sig === "BUY" ? "var(--pos)" : sig === "SELL" ? "var(--neg)" : "var(--accent)";
+      const r = nd.isOpen ? 26 : 22;
+      const probTxt = nd.scan?.prob_up != null ? `${(Number(nd.scan.prob_up) * 100).toFixed(0)}%` : "--";
+      const halo = nd.isOpen
+        ? `<circle class="corr-node-halo" cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="${r + 7}" fill="none" stroke="var(--pos)" stroke-width="1.5" />`
+        : "";
+      return `
+        <g class="corr-node" data-idx="${nd.idx}" tabindex="0">
+          ${halo}
+          <circle cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="${r}" fill="var(--bg-pane)" stroke="${ringColor}" stroke-width="${nd.isOpen ? 2.4 : 1.8}" />
+          <text x="${nd.x.toFixed(1)}" y="${(nd.y - 2).toFixed(1)}" text-anchor="middle" fill="var(--ink-primary)" font-size="10.5" font-weight="700" font-family="var(--font-mono)">${escapeHtml(nd.short)}</text>
+          <text x="${nd.x.toFixed(1)}" y="${(nd.y + 10).toFixed(1)}" text-anchor="middle" fill="${ringColor}" font-size="8.5" font-weight="600" font-family="var(--font-mono)">${sig} ${probTxt}</text>
+        </g>
+      `;
+    })
+    .join("");
+
+  wrap.innerHTML = `
+    <div id="corrGraphHud" class="corr-graph-hud mono">
+      <span>HOVER NODE UNTUK INSPEKSI SINYAL ML+BAYES &amp; KORELASI PAIR</span>
+      <span><span class="text-pos">● BUY</span> · <span class="text-neg">● SELL / CORR >= ${warnThr}</span> · <span class="text-accent">● HOLD</span></span>
+    </div>
+    <svg id="corrNetworkSvg" class="corr-net-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Peta Jaringan Korelasi Watchlist">
+      ${edgesHtml.join("")}
+      ${pillsHtml.join("")}
+      ${nodesHtml}
+    </svg>
+  `;
+
+  const svg = $("corrNetworkSvg");
+  const hud = $("corrGraphHud");
+  if (!svg || !hud) return;
+  const defaultHud = hud.innerHTML;
+
+  const focusNode = (idx) => {
+    svg.classList.add("has-focus");
+    const connected = new Set([idx]);
+    svg.querySelectorAll(".corr-edge, .corr-edge-pill").forEach((el) => {
+      const [a, b] = String(el.dataset.pair || "").split("-").map(Number);
+      const hit = a === idx || b === idx;
+      el.classList.toggle("is-focused", hit);
+      if (hit) {
+        connected.add(a);
+        connected.add(b);
+      }
+    });
+    svg.querySelectorAll(".corr-node").forEach((el) => {
+      el.classList.toggle("is-focused", connected.has(Number(el.dataset.idx)));
+    });
+    const nd = nodes[idx];
+    const row = mat[idx] || [];
+    let maxPair = "--";
+    let maxR = -1;
+    row.forEach((v, j) => {
+      if (j !== idx && Math.abs(Number(v)) > maxR) {
+        maxR = Math.abs(Number(v));
+        maxPair = `${syms[j].replace("/USDT", "")} (${Number(v).toFixed(2)})`;
+      }
+    });
+    const sc = nd.scan;
+    const evStr = sc?.ev_evaluation ? `EV ${Number(sc.ev_evaluation.expected_value_pct || 0) >= 0 ? "+" : ""}${Number(sc.ev_evaluation.expected_value_pct || 0).toFixed(2)}%` : "EV --";
+    const crewStr = sc?.crew_strategy || "--";
+    const pxStr = state.quoteMeta[nd.sym]?.price ? fmtPrice(state.quoteMeta[nd.sym].price) : (sc?.price ? fmtPrice(sc.price) : "--");
+    hud.innerHTML = `<span><strong>${escapeHtml(nd.sym)}</strong> ${pxStr} · CREW <strong class="text-accent">${escapeHtml(crewStr)}</strong> · ${evStr}</span><span>KORELASI TERKUAT: <strong class="${maxR >= warnThr ? "text-neg" : "text-pos"}">${escapeHtml(maxPair)}</strong></span>`;
+  };
+
+  const clearFocus = () => {
+    svg.classList.remove("has-focus");
+    svg.querySelectorAll(".is-focused").forEach((el) => el.classList.remove("is-focused"));
+    hud.innerHTML = defaultHud;
+  };
+
+  svg.querySelectorAll(".corr-node").forEach((el) => {
+    const idx = Number(el.dataset.idx);
+    el.addEventListener("mouseenter", () => focusNode(idx));
+    el.addEventListener("focus", () => focusNode(idx));
+    el.addEventListener("mouseleave", clearFocus);
+    el.addEventListener("blur", clearFocus);
+  });
+}
+
+function setPipelineScanningPulse(active) {
+  $("pipelineStripGrid")?.classList.toggle("is-pulsing", Boolean(active));
+  $("decisionFunnelBar")?.classList.toggle("is-pulsing", Boolean(active));
+}
+
+function flashPipelineResult(qt) {
+  setPipelineScanningPulse(false);
+  const pipeEl = $("pipelineStripGrid");
+  if (!pipeEl || !qt?.pipeline_status) return;
+  const cells = pipeEl.querySelectorAll(".pipe-cell");
+  qt.pipeline_status.forEach((m, idx) => {
+    const cell = cells[idx];
+    if (!cell) return;
+    cell.classList.remove("pipe-flash-pos", "pipe-flash-neg");
+    void cell.offsetWidth;
+    const st = String(m.status || "").toUpperCase();
+    if (st === "OK") cell.classList.add("pipe-flash-pos");
+    else if (st === "BLOCKED") cell.classList.add("pipe-flash-neg");
+  });
+}
+
+function applyMotionPreference(reduced, persist = true) {
+  const isReduced = Boolean(reduced);
+  if (isReduced) {
+    document.documentElement.setAttribute("data-motion", "reduced");
+  } else {
+    document.documentElement.removeAttribute("data-motion");
+  }
+  if (persist) {
+    try {
+      localStorage.setItem("octaviq_motion_reduced", isReduced ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }
+  const btn = $("btnMotionToggle");
+  if (btn) {
+    btn.textContent = isReduced ? "MOTION: OFF" : "MOTION: ON";
+    btn.classList.toggle("text-pos", !isReduced);
+    btn.classList.toggle("text-muted", isReduced);
+  }
+  if (state.sentinel && typeof state.sentinel.setReducedMotion === "function") {
+    state.sentinel.setReducedMotion(isReduced);
+  }
+}
+
 function renderLiveCorrelationMatrix(corr) {
+  renderCorrelationNetworkGraph(corr);
   const wrap = $("liveCorrWrap");
   const badge = $("liveCorrWarnBadge");
   if (!wrap) return;
@@ -1912,6 +2216,8 @@ async function loadMarketChart() {
           regime: reg.current || "",
           signal: data.latest_scan?.signal || "",
           probUp: data.latest_scan?.prob_up ?? null,
+          crew: data.latest_scan?.crew_strategy || "",
+          evNetPct: data.latest_scan?.ev_evaluation?.expected_value_pct ?? null,
         });
       }
     }
@@ -2313,9 +2619,16 @@ function connectWebSocket() {
         }
       } else if (msg.type === "bot_activity" && msg.data) {
         const { stage, symbol, message } = msg.data;
-        if (stage === "SCANNING") state.isScanningCycle = true;
+        if (stage === "SCANNING") {
+          state.isScanningCycle = true;
+          setPipelineScanningPulse(true);
+        }
         if (state.sentinel) {
-          state.sentinel.triggerActivity(stage || "SCANNING", { symbol });
+          state.sentinel.triggerActivity(stage || "SCANNING", {
+            symbol,
+            note: symbol ? `${symbol} · ${stage}` : "WATCHLIST SCAN",
+            targetSelector: stage === "AI_VALIDATING" ? "#crewPipelinePane" : "#decisionFunnelPane",
+          });
           syncSentinelBadge(stage);
         }
         pushSentinelTape(stage || "ACTIVITY", message || `Memproses ${symbol || "watchlist"}...`, "accent");
@@ -2326,21 +2639,47 @@ function connectWebSocket() {
       } else if (msg.type === "cycle_complete" || msg.type === "position_closed" || msg.type === "ai_analysis") {
         state.isScanningCycle = false;
         if (msg.type === "cycle_complete") {
-          const evCount = (msg.data?.events || []).length;
-          const actEv = (msg.data?.events || []).find((e) =>
+          const evs = msg.data?.events || [];
+          const evCount = evs.length;
+          const actEv = evs.find((e) =>
             ["BUY_OPENED", "SHORT_OPENED", "TAKE_PROFIT", "STOP_LOSS"].includes(e.action)
+          );
+          const blkEv = evs.find((e) =>
+            ["VETTING_BLOCKED", "EV_GATE_BLOCKED", "AI_VETOED", "CORRELATION_GUARD_BLOCKED"].includes(e.action)
           );
           if (actEv && state.sentinel) {
             const isNeg = actEv.action === "STOP_LOSS" || actEv.action === "SHORT_OPENED";
-            state.sentinel.triggerActivity("EXECUTING", { symbol: actEv.symbol, sentiment: isNeg ? "neg" : "pos" });
+            const evTxt = actEv.ev_net_pct != null ? ` EV ${actEv.ev_net_pct >= 0 ? "+" : ""}${actEv.ev_net_pct}%` : "";
+            const note = `${actEv.strategy_id || actEv.symbol}${evTxt}`;
+            state.sentinel.triggerActivity("EXECUTING", {
+              symbol: actEv.symbol,
+              sentiment: isNeg ? "neg" : "pos",
+              note,
+              targetSelector: "#crewPipelinePane",
+            });
             if (window.AegisAudio) window.AegisAudio.play(isNeg ? "alert" : "approve");
+          } else if (blkEv && state.sentinel) {
+            state.sentinel.triggerActivity("SCANNING", {
+              symbol: blkEv.symbol,
+              sentiment: "neg",
+              note: `${blkEv.action.replace("_BLOCKED", "")} · ${blkEv.symbol}`,
+              targetSelector: "#decisionFunnelPane",
+            });
           }
-          pushSentinelTape("CYCLE", `Scan selesai (${evCount} event diproses).`, actEv ? "pos" : "muted");
+          pushSentinelTape("CYCLE", `Scan selesai (${evCount} event diproses).`, actEv ? "pos" : blkEv ? "accent" : "muted");
+          setTimeout(() => flashPipelineResult(msg.data?.summary?.quant_telemetry), 90);
         } else if (msg.type === "ai_analysis") {
+          setPipelineScanningPulse(false);
           const dec = msg.data?.validation?.decision || "DONE";
           const tone = dec === "APPROVE" ? "pos" : dec === "VETO" ? "neg" : "accent";
-          if (state.sentinel && dec !== "VETO") {
-            state.sentinel.triggerActivity("EXECUTING", { symbol: msg.data?.symbol, sentiment: tone });
+          if (state.sentinel) {
+            const crewTag = msg.data?.crew_selection?.strategy_id || msg.data?.symbol || "";
+            state.sentinel.triggerActivity(dec === "VETO" ? "SCANNING" : "EXECUTING", {
+              symbol: msg.data?.symbol,
+              sentiment: tone,
+              note: `${crewTag} · AI ${dec}`,
+              targetSelector: "#miniOrderBookPane",
+            });
           }
           if (window.AegisAudio) window.AegisAudio.play(dec === "VETO" ? "alert" : "approve");
           pushSentinelTape("GEMINI", `${msg.data?.symbol || ""} -> ${dec}`, tone);
@@ -2493,8 +2832,11 @@ function bindEvents() {
   $("btnCycleNow").addEventListener("click", async () => {
     const btn = $("btnCycleNow");
     state.isScanningCycle = true;
+    setPipelineScanningPulse(true);
     if (state.sentinel) {
-      state.sentinel.triggerActivity("SCANNING");
+      state.sentinel.triggerActivity("SCANNING", {
+        targetSelector: "#decisionFunnelPane",
+      });
       syncSentinelBadge("SCANNING");
     }
     updateSentinelClock();
@@ -2502,6 +2844,7 @@ function bindEvents() {
       await withButtonLoading(btn, `${ICON.refresh}<span>Scanning...</span>`, async () => {
         const res = await apiFetch("/api/bot/cycle-now", { method: "POST", body: JSON.stringify({}) });
         renderSummary(res.summary);
+        flashPipelineResult(res.summary?.quant_telemetry);
         await refreshLiveViews(false);
         toast(`Siklus selesai (${(res.events || []).length} event diproses).`, "ok");
       });
@@ -2509,6 +2852,7 @@ function bindEvents() {
       toast(`Gagal menjalankan siklus: ${err.message}`, "err");
     } finally {
       state.isScanningCycle = false;
+      setPipelineScanningPulse(false);
       updateSentinelClock();
     }
   });
@@ -3018,6 +3362,11 @@ function bindEvents() {
 
   $("btnRefreshOps")?.addEventListener("click", loadOpsHealth);
   $("btnRefreshCorr")?.addEventListener("click", () => loadQuantTelemetry(true));
+  $("btnMotionToggle")?.addEventListener("click", () => {
+    const currentlyReduced = document.documentElement.getAttribute("data-motion") === "reduced";
+    applyMotionPreference(!currentlyReduced, true);
+    toast(currentlyReduced ? "Animasi telemetri diaktifkan." : "Mode hemat gerak (Reduced Motion) diaktifkan.", "info");
+  });
 
   $("btnRefreshAiStatus")?.addEventListener("click", async () => {
     try {
@@ -3353,6 +3702,7 @@ async function startAuthenticatedApp() {
 
 async function boot() {
   applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
+  applyMotionPreference(document.documentElement.getAttribute("data-motion") === "reduced", false);
   bindEvents();
   try {
     const me = await apiFetch("/api/auth/me");

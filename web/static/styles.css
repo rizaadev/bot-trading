@@ -2288,6 +2288,165 @@ html, body {
   background: var(--neg);
 }
 
+/* ==================== v7.3 REAL-DATA KINETIC ANIMATIONS ==================== */
+
+/* 1. Animated Decision Pipeline Pulse (active only during real scan / cycle events) */
+@keyframes pipeScanWave {
+  0%, 100% { border-color: var(--border-hairline); background: var(--bg-void); }
+  45% { border-color: var(--accent-border); background: var(--accent-soft); }
+}
+
+@keyframes pipeFlashPos {
+  0% { border-color: var(--pos); background: var(--pos-soft); }
+  100% { border-color: var(--border-hairline); background: var(--bg-void); }
+}
+
+@keyframes pipeFlashNeg {
+  0% { border-color: var(--neg); background: var(--neg-soft); }
+  100% { border-color: var(--border-hairline); background: var(--bg-void); }
+}
+
+.pipeline-strip-grid.is-pulsing .pipe-cell,
+.funnel-grid.is-pulsing .funnel-step {
+  animation: pipeScanWave 1.15s ease-in-out infinite;
+}
+
+.pipeline-strip-grid.is-pulsing .pipe-cell:nth-child(1),
+.funnel-grid.is-pulsing .funnel-step:nth-child(1) { animation-delay: 0ms; }
+.pipeline-strip-grid.is-pulsing .pipe-cell:nth-child(2),
+.funnel-grid.is-pulsing .funnel-step:nth-child(2) { animation-delay: 90ms; }
+.pipeline-strip-grid.is-pulsing .pipe-cell:nth-child(3),
+.funnel-grid.is-pulsing .funnel-step:nth-child(3) { animation-delay: 180ms; }
+.pipeline-strip-grid.is-pulsing .pipe-cell:nth-child(4),
+.funnel-grid.is-pulsing .funnel-step:nth-child(4) { animation-delay: 270ms; }
+.pipeline-strip-grid.is-pulsing .pipe-cell:nth-child(5),
+.funnel-grid.is-pulsing .funnel-step:nth-child(5) { animation-delay: 360ms; }
+.pipeline-strip-grid.is-pulsing .pipe-cell:nth-child(6),
+.funnel-grid.is-pulsing .funnel-step:nth-child(6) { animation-delay: 450ms; }
+.funnel-grid.is-pulsing .funnel-step:nth-child(7) { animation-delay: 540ms; }
+.funnel-grid.is-pulsing .funnel-step:nth-child(8) { animation-delay: 630ms; }
+
+.pipe-cell.pipe-flash-pos { animation: pipeFlashPos 1.1s ease-out 1; }
+.pipe-cell.pipe-flash-neg { animation: pipeFlashNeg 1.2s ease-out 1; }
+
+/* 2. Strategy Crew Holding Micro-Pulse (only when open_positions > 0) */
+@keyframes crewLedPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.85); }
+}
+
+.crew-card.is-holding {
+  border-color: var(--pos-border);
+}
+
+.crew-live-led {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--pos);
+  margin-right: 5px;
+  vertical-align: middle;
+  animation: crewLedPulse 1.8s ease-in-out infinite;
+}
+
+/* 3. Interactive Correlation & Signal Network Graph */
+.corr-graph-wrap {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-void);
+}
+
+.corr-graph-hud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.corr-net-svg {
+  width: 100%;
+  height: 268px;
+  display: block;
+  user-select: none;
+}
+
+@keyframes corrDashFlow {
+  to { stroke-dashoffset: -24; }
+}
+
+@keyframes corrNodeBreath {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.12; }
+}
+
+.corr-edge {
+  transition: opacity 0.2s ease, stroke-width 0.2s ease;
+}
+
+.corr-edge.is-warn-edge {
+  stroke-dasharray: 6 6;
+  animation: corrDashFlow 1.8s linear infinite;
+}
+
+.corr-node {
+  cursor: pointer;
+  transition: opacity 0.2s ease;
+}
+
+.corr-node-halo {
+  animation: corrNodeBreath 2.2s ease-in-out infinite;
+}
+
+.corr-net-svg.has-focus .corr-node:not(.is-focused) { opacity: 0.24; }
+.corr-net-svg.has-focus .corr-edge:not(.is-focused) { opacity: 0.10; }
+.corr-net-svg.has-focus .corr-edge-pill:not(.is-focused) { opacity: 0.12; }
+
+/* 4. Animated Monte Carlo Trajectory Fan + Interactive Crosshair */
+@keyframes mcDrawPath {
+  from { stroke-dashoffset: 900; }
+  to { stroke-dashoffset: 0; }
+}
+
+.mc-traj-path {
+  fill: none;
+  stroke-width: 1;
+  stroke-dasharray: 900;
+  stroke-dashoffset: 0;
+  animation: mcDrawPath 0.85s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.mc-cone-svg {
+  cursor: crosshair;
+}
+
+.mc-crosshair-line {
+  pointer-events: none;
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.mc-hover-dot {
+  pointer-events: none;
+}
+
+/* Global user-toggled Reduced Motion override */
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+}
+
 /* ==================== RESPONSIVE BREAKPOINTS ==================== */
 
 @media (max-width: 1180px) {

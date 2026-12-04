@@ -457,3 +457,29 @@ async def test_telemetry_sqlite_persistence_and_telegram_v73_commands(tmp_path):
     reply_status = await tg.handle_text_command("12345", "/status")
     assert reply_status is not None and "ACTIVE" in reply_status
 
+
+def test_monte_carlo_sample_paths_and_motion_ui(tmp_path):
+    from bot.engine.quant_lab import run_monte_carlo_simulation
+
+    trades = [
+        {"realized_pnl": 140.0, "closed_at": "2026-12-01T01:00:00+00:00"},
+        {"realized_pnl": -65.0, "closed_at": "2026-12-01T03:00:00+00:00"},
+        {"realized_pnl": 210.0, "closed_at": "2026-12-01T06:00:00+00:00"},
+        {"realized_pnl": 95.0, "closed_at": "2026-12-01T09:00:00+00:00"},
+        {"realized_pnl": -40.0, "closed_at": "2026-12-01T12:00:00+00:00"},
+    ]
+    mc = run_monte_carlo_simulation(trades, initial_capital=10000.0, simulations=200)
+    assert mc["available"] is True
+    assert isinstance(mc["sample_paths"], list)
+    assert 1 <= len(mc["sample_paths"]) <= 24
+    assert len(mc["sample_paths"][0]) == len(mc["percentile_fan"])
+
+    cfg = BotConfig(data_dir=tmp_path / "ui_motion", auth_enabled=False)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        html = client.get("/").text
+        assert "btnMotionToggle" in html
+        assert "liveCorrGraphWrap" in html
+        assert "octaviq_motion_reduced" in html
+
+

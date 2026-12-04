@@ -96,6 +96,16 @@ def run_monte_carlo_simulation(
             }
         )
 
+    # Export 24 real stratified bootstrap trajectories (P02..P98 by final equity) for Ruin Cone visualization
+    order = np.argsort(final_equities)
+    n_samples = min(24, sims)
+    pick_q = np.linspace(0.02, 0.98, n_samples)
+    pick_idx = np.unique(np.clip((pick_q * (sims - 1)).astype(int), 0, sims - 1))
+    sample_paths: list[list[float]] = []
+    for pos_i in pick_idx:
+        sim_row = paths[int(order[pos_i]), step_indices]
+        sample_paths.append([round(float(v), 2) for v in sim_row])
+
     return {
         "available": True,
         "simulations": sims,
@@ -112,6 +122,7 @@ def run_monte_carlo_simulation(
         "prob_profit_pct": round(float(np.mean(final_equities > cap) * 100.0), 2),
         "prob_ruin_pct": round(float(np.mean(max_dds >= ruin_drawdown_pct) * 100.0), 2),
         "percentile_fan": fan,
+        "sample_paths": sample_paths,
     }
 
 

@@ -161,8 +161,9 @@
       }
 
       this.reducedMotion =
-        typeof global.matchMedia === "function" &&
-        global.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        document.documentElement.getAttribute("data-motion") === "reduced" ||
+        (typeof global.matchMedia === "function" &&
+          global.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
       this.width = global.innerWidth || 1280;
       this.height = global.innerHeight || 800;
@@ -173,6 +174,7 @@
       this.mode = "STANDBY";
       this.activityUntil = 0;
       this.activitySentiment = "accent";
+      this.activityNote = "";
       this.inspectedLabel = "--";
 
       // Strictly grounded real-state telemetry context (zero fake metrics)
@@ -182,6 +184,8 @@
         signal: "",
         probUp: null,
         regime: "",
+        crew: "",
+        evNetPct: null,
       };
 
       this.watchlist = ["BTC/USDT", "ETH/USDT", "SOL/USDT"];
@@ -395,26 +399,55 @@
             ? Number(ctx.probUp)
             : this.telemetryContext.probUp,
         regime: ctx.regime != null ? String(ctx.regime) : this.telemetryContext.regime,
+        crew: ctx.crew != null ? String(ctx.crew) : (this.telemetryContext.crew || ""),
+        evNetPct:
+          ctx.evNetPct != null && Number.isFinite(Number(ctx.evNetPct))
+            ? Number(ctx.evNetPct)
+            : (this.telemetryContext.evNetPct ?? null),
       };
+    }
+
+    setReducedMotion(flag) {
+      this.reducedMotion = Boolean(flag);
+      if (this.reducedMotion) {
+        this.microSparks = [];
+      }
     }
 
     triggerActivity(mode, info = {}) {
       const m = String(mode || "SCANNING").toUpperCase();
       this.mode = m;
-      this.activityUntil = performance.now() + (m === "EXECUTING" ? 4200 : 3200);
+      this.activityUntil = performance.now() + (m === "EXECUTING" ? 4400 : 3400);
       this.activitySentiment =
         info.sentiment || (m === "LOCKDOWN" ? "neg" : m === "AI_VALIDATING" ? "tech" : "accent");
+      this.activityNote = info.note ? String(info.note).slice(0, 42) : "";
 
       if (info.symbol) this._setInspected(String(info.symbol));
       this.tickPulse = clamp(this.tickPulse + 0.65, 0, 1.5);
 
-      if (this.roamEnabled && info.symbol) {
-        const wp = this.waypoints.find(
-          (w) => w.label === info.symbol || w.label.includes(info.symbol)
-        );
-        if (wp) {
-          this.target = { x: wp.x, y: wp.y, label: wp.label };
-          this.pauseUntil = performance.now() + 950;
+      if (this.roamEnabled) {
+        let steered = false;
+        if (info.targetSelector) {
+          const el = document.querySelector(info.targetSelector);
+          if (el) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.bottom > 70 && r.top < this.height - 50) {
+              const tx = clamp(r.right - 74, 72, this.width - 72);
+              const ty = clamp(r.top + Math.min(46, r.height * 0.4), 76, this.height - 64);
+              this.target = { x: tx, y: ty, label: info.symbol || m };
+              this.pauseUntil = performance.now() + 1050;
+              steered = true;
+            }
+          }
+        }
+        if (!steered && info.symbol) {
+          const wp = this.waypoints.find(
+            (w) => w.label === info.symbol || w.label.includes(info.symbol)
+          );
+          if (wp) {
+            this.target = { x: wp.x, y: wp.y, label: wp.label };
+            this.pauseUntil = performance.now() + 950;
+          }
         }
       }
       if (!this.reducedMotion) {
@@ -524,6 +557,21 @@
         const r = mainChart.getBoundingClientRect();
         safeAdd(r.right - 165, r.top + 108, this.telemetryContext.symbol || "CHART");
         safeAdd(r.left + 110, r.top + 108, "EMA GRID");
+        const obPane = document.querySelector("#miniOrderBookPane");
+        if (!isHiddenOrZero(obPane)) {
+          const ro = obPane.getBoundingClientRect();
+          safeAdd(ro.right - 56, ro.top + 48, "ORDER BOOK");
+        }
+        const funnelPane = document.querySelector("#decisionFunnelPane");
+        if (!isHiddenOrZero(funnelPane)) {
+          const rf = funnelPane.getBoundingClientRect();
+          safeAdd(rf.right - 68, rf.top + 38, "FUNNEL");
+        }
+        const crewPane = document.querySelector("#crewPipelinePane");
+        if (!isHiddenOrZero(crewPane)) {
+          const rc = crewPane.getBoundingClientRect();
+          safeAdd(rc.right - 68, rc.top + 44, this.telemetryContext.crew || "CREW");
+        }
         document.querySelectorAll("#sidebarWatchlist .watch-row").forEach((row) => {
           if (isHiddenOrZero(row)) return;
           const rw = row.getBoundingClientRect();
@@ -1228,15 +1276,26 @@
     _drawTelemetryCallout(ctx, accent) {
       let tagText = this.mode;
       const ctxInfo = this.telemetryContext;
-      const sym = ctxInfo.symbol || (this.inspectedLabel !== "--" ? this.inspectedLabel : "");
-      if (sym && ctxInfo.symbol && sym === ctxInfo.symbol && ctxInfo.price > 0) {
-        const pxStr =
-          ctxInfo.price >= 1000
-            ? `$${ctxInfo.price.toLocaleString("en-US", { maximumFractionDigits: 2 })}`
-            : `$${ctxInfo.price.toFixed(ctxInfo.price >= 1 ? 4 : 6)}`;
-        tagText = `${this.mode} · ${sym} ${pxStr}`;
-      } else if (sym) {
-        tagText = `${this.mode} · ${sym}`;
+      const now = performance.now();
+      if (this.activityNote && now < this.activityUntil) {
+        tagText = `${this.mode} · ${this.activityNote}`;
+      } else {
+        const sym = ctxInfo.symbol || (this.inspectedLabel !== "--" ? this.inspectedLabel : "");
+        if (sym && ctxInfo.symbol && sym === ctxInfo.symbol && ctxInfo.price > 0) {
+          const pxStr =
+            ctxInfo.price >= 1000
+              ? `$${ctxInfo.price.toLocaleString("en-US", { maximumFractionDigits: 2 })}`
+              : `$${ctxInfo.price.toFixed(ctxInfo.price >= 1 ? 4 : 6)}`;
+          const extra =
+            ctxInfo.evNetPct != null
+              ? ` · EV ${ctxInfo.evNetPct >= 0 ? "+" : ""}${ctxInfo.evNetPct.toFixed(2)}%`
+              : ctxInfo.crew
+              ? ` · ${ctxInfo.crew}`
+              : "";
+          tagText = `${this.mode} · ${sym} ${pxStr}${extra}`;
+        } else if (sym) {
+          tagText = `${this.mode} · ${sym}`;
+        }
       }
 
       ctx.save();

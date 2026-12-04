@@ -11,6 +11,9 @@
         if (saved === "light" || saved === "dark") {
           document.documentElement.setAttribute("data-theme", saved);
         }
+        if (localStorage.getItem("octaviq_motion_reduced") === "1") {
+          document.documentElement.setAttribute("data-motion", "reduced");
+        }
       } catch (e) {}
     })();
   </script>
@@ -429,6 +432,7 @@
                 <h2 class="pane-title mono">AGEN PEMANTAU OCTAVIQ SENTINEL</h2>
               </div>
               <div class="head-inline">
+                <button id="btnMotionToggle" class="btn btn-ghost btn-sm mono text-pos" type="button" title="Aktifkan atau hentikan animasi telemetri real-time">MOTION: ON</button>
                 <button id="btnSentinelRoam" class="btn btn-ghost btn-sm mono text-pos" type="button" title="Tampilkan atau sembunyikan animasi robot laba-laba di layar">ROAM: ON</button>
                 <button id="btnSentinelAudio" class="btn btn-ghost btn-sm mono" type="button" title="Suara efek klik &amp; notifikasi">AUDIO: OFF</button>
                 <span id="sentinelStateBadge" class="stamp stamp-warn"><i class="led"></i>STANDBY</span>
@@ -549,11 +553,14 @@
             </div>
             <section class="pane-block">
               <div class="pane-head">
-                <h2 class="pane-title mono">MATRIKS KORELASI WATCHLIST AKTIF</h2>
+                <h2 class="pane-title mono">PETA JARINGAN SINYAL &amp; MATRIKS KORELASI WATCHLIST</h2>
                 <div class="head-inline">
                   <span id="liveCorrWarnBadge" class="stamp stamp-muted">CEK KORELASI</span>
                   <button id="btnRefreshCorr" class="btn btn-secondary btn-sm" type="button">Hitung Ulang Korelasi</button>
                 </div>
+              </div>
+              <div id="liveCorrGraphWrap" class="corr-graph-wrap">
+                <div class="empty-box">Menyiapkan grafik jaringan korelasi &amp; sinyal...</div>
               </div>
               <div id="liveCorrWrap" class="table-wrap">
                 <div class="empty-box">Memuat matriks korelasi watchlist...</div>
