@@ -1132,6 +1132,22 @@ def test_atomic_sqlite_backup_script_integrity_and_retention(tmp_path):
         conn.close()
 
 
+def test_binance_futures_testnet_uses_enable_demo_trading():
+    from bot.broker.execution import ExecutionBroker
+
+    br = ExecutionBroker(
+        mode="EXCHANGE_TESTNET",
+        testnet_exchange="binance",
+        api_key="test_key",
+        api_secret="test_secret",
+        market_type="futures",
+    )
+    client = br._get_exchange_client()
+    api_urls = str(client.urls.get("api", "")).lower()
+    assert "demo-fapi.binance.com" in api_urls
+    assert getattr(client, "enableDemoTrading", False) or "demo-fapi" in api_urls
+
+
 
 
 

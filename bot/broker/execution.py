@@ -316,9 +316,23 @@ class ExecutionBroker:
                     },
                 }
             )
-            client.set_sandbox_mode(True)
+            if (
+                self.testnet_exchange == "binance"
+                and self.market_type == "futures"
+                and hasattr(client, "enable_demo_trading")
+            ):
+                client.enable_demo_trading(True)
+            else:
+                client.set_sandbox_mode(True)
             api_urls = str(client.urls.get("api", "")).lower()
-            if "testnet" not in api_urls and "sandbox" not in api_urls and "binancefuture" not in api_urls:
+            if (
+                "testnet" not in api_urls
+                and "sandbox" not in api_urls
+                and "binancefuture" not in api_urls
+                and "demo-fapi" not in api_urls
+                and "demo-api" not in api_urls
+                and "api-demo" not in api_urls
+            ):
                 raise RuntimeError(
                     f"SAFETY ABORT: Gagal memverifikasi URL sandbox/testnet untuk {self.testnet_exchange}: {api_urls}"
                 )
