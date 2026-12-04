@@ -397,6 +397,72 @@ class ExecutionBroker:
             return {"orderLinkId": client_order_id}
         return {"newClientOrderId": client_order_id}
 
+    def _exchange_symbol(self, client: Any, symbol: str) -> str:
+        """Map canonical BASE/QUOTE to CCXT perpetual symbol (BASE/QUOTE:QUOTE) when on Futures."""
+        sym = symbol.upper().strip()
+        if self.market_type == "futures" and "/" in sym and ":" not in sym:
+            quote = sym.split("/", 1)[1]
+            perp_sym = f"{sym}:{quote}"
+            try:
+                if not getattr(client, "markets", None) and hasattr(client, "load_markets"):
+                    client.load_markets()
+                markets = getattr(client, "markets", None) or {}
+                if perp_sym in markets:
+                    return perp_sym
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Market symbol mapping fallback for %s: %s", sym, exc)
+        return sym
+
+    def _resolve_order_filled(
+        self, client: Any, ex_symbol: str, order: dict[str, Any], fallback_qty: float
+    ) -> tuple[float, float | None, float | None]:
+        """Resolve true filled qty without misreading explicit 0.0 as falsy."""
+        raw_filled = order.get("filled")
+        status = str(order.get("status") or "").lower()
+        oid = str(order.get("id") or "")
+
+        if raw_filled is None and oid and hasattr(client, "fetch_order"):
+            try:
+                params = {"acknowledged": True} if self.active_exchange_name == "bybit" else {}
+                refreshed = client.fetch_order(oid, ex_symbol, params) if params else client.fetch_order(oid, ex_symbol)
+                if isinstance(refreshed, dict):
+                    order = refreshed
+                    raw_filled = order.get("filled")
+                    status = str(order.get("status") or "").lower()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("fetch_order fill lookup skipped for %s (%s): %s", oid, ex_symbol, exc)
+
+        if raw_filled is not None:
+            filled = float(raw_filled)
+        elif status in ("canceled", "cancelled", "rejected", "expired"):
+            filled = 0.0
+        else:
+            filled = float(order.get("amount") or fallback_qty)
+
+        avg = order.get("average") or order.get("price")
+        cost = order.get("cost")
+        return filled, (float(avg) if avg is not None else None), (float(cost) if cost is not None else None)
+
+    def _exchange_has_open_position(self, client: Any, ex_symbol: str, symbol: str, pos_side: str) -> bool:
+        """Check if exchange currently holds a non-zero position/balance for this symbol."""
+        try:
+            if self.market_type == "futures" and hasattr(client, "fetch_positions"):
+                positions = client.fetch_positions([ex_symbol]) or []
+                for p in positions:
+                    contracts = abs(float(p.get("contracts") or 0.0))
+                    info_sz = abs(float((p.get("info") or {}).get("size") or 0.0))
+                    if contracts > 0.0 or info_sz > 0.0:
+                        return True
+                return False
+            if hasattr(client, "fetch_balance"):
+                bal = client.fetch_balance() or {}
+                base = symbol.split("/", 1)[0].upper()
+                tot = float((bal.get("total") or {}).get(base, 0.0) or 0.0)
+                return tot > 0.0
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Exchange open-position check failed for %s: %s", ex_symbol, exc)
+        return True
+
     def preflight_buy_check(
         self,
         symbol: str,
@@ -430,19 +496,20 @@ class ExecutionBroker:
             return PreflightResult(ok=True, precise_qty=qty)
 
         client = self._get_exchange_client()
-        precise_qty = self._format_amount(client, symbol, qty)
+        ex_symbol = self._exchange_symbol(client, symbol)
+        precise_qty = self._format_amount(client, ex_symbol, qty)
         min_amount = 0.0
         min_notional = 0.0
 
         try:
             if not getattr(client, "markets", None) and hasattr(client, "load_markets"):
                 client.load_markets()
-            mkt = (getattr(client, "markets", None) or {}).get(symbol) or {}
+            mkt = (getattr(client, "markets", None) or {}).get(ex_symbol) or {}
             limits = mkt.get("limits") or {}
             min_amount = float(((limits.get("amount") or {}).get("min")) or 0.0)
             min_notional = float(((limits.get("cost") or {}).get("min")) or 0.0)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Market metadata lookup skipped for %s: %s", symbol, exc)
+            logger.debug("Market metadata lookup skipped for %s: %s", ex_symbol, exc)
 
         if min_amount > 0 and precise_qty < min_amount:
             return PreflightResult(
@@ -461,7 +528,7 @@ class ExecutionBroker:
                 min_notional=min_notional,
             )
 
-        ob = self._analyze_orderbook(client, symbol)
+        ob = self._analyze_orderbook(client, ex_symbol)
         bid = ob["bid"]
         ask = ob["ask"]
         spread_pct = ob["spread_pct"]
@@ -625,7 +692,8 @@ class ExecutionBroker:
                     time.sleep(self.smart_maker_wait_sec)
                 if hasattr(client, "fetch_order"):
                     try:
-                        refreshed = client.fetch_order(oid, symbol)
+                        fo_params = {"acknowledged": True} if self.active_exchange_name == "bybit" else {}
+                        refreshed = client.fetch_order(oid, symbol, fo_params) if fo_params else client.fetch_order(oid, symbol)
                         if refreshed:
                             placed = refreshed
                             filled_now = float(refreshed.get("filled") or 0.0)
@@ -672,9 +740,16 @@ class ExecutionBroker:
             fb = self._submit_standard_order(
                 client, symbol, side, rem_qty, ref_price, fb_cid, reduce_only, force_ioc=True
             )
-            fb_filled = float(fb.get("filled") or fb.get("amount") or rem_qty)
-            fb_px = float(fb.get("average") or fb.get("price") or ref_price)
-            fb_cost = float(fb.get("cost") or (fb_filled * fb_px))
+            fb_filled, fb_px_opt, fb_cost_opt = self._resolve_order_filled(client, symbol, fb, rem_qty)
+            if fb_filled <= 0.0 and reduce_only:
+                # Closing an open position must not get stranded by a tight IOC limit -> market close fallback
+                fb_mkt = self._submit_standard_order(
+                    client, symbol, side, rem_qty, ref_price, f"{client_order_id}_mkt", reduce_only, force_ioc=False
+                )
+                fb = fb_mkt
+                fb_filled, fb_px_opt, fb_cost_opt = self._resolve_order_filled(client, symbol, fb_mkt, rem_qty)
+            fb_px = fb_px_opt if (fb_px_opt and fb_px_opt > 0) else ref_price
+            fb_cost = fb_cost_opt if (fb_cost_opt and fb_cost_opt > 0) else (fb_filled * fb_px)
             total_filled += fb_filled
             total_cost += fb_cost
             last_order_id = str(fb.get("id") or last_order_id)
@@ -823,22 +898,23 @@ class ExecutionBroker:
             raise RuntimeError(f"Pre-trade check ditolak ({symbol} {clean_pos_side}): {pre.reason}")
 
         client = self._get_exchange_client()
-        self._ensure_futures_margin_and_leverage(client, symbol)
+        ex_symbol = self._exchange_symbol(client, symbol)
+        self._ensure_futures_margin_and_leverage(client, ex_symbol)
         order = self._submit_exchange_order(
             client=client,
-            symbol=symbol,
+            symbol=ex_symbol,
             side=order_side,
             precise_qty=pre.precise_qty,
             ref_price=market_price,
             client_order_id=client_oid,
             reduce_only=False,
         )
-        filled_qty = float(order.get("filled") or order.get("amount") or pre.precise_qty)
+        filled_qty, avg_opt, cost_opt = self._resolve_order_filled(client, ex_symbol, order, pre.precise_qty)
         if filled_qty <= 0:
             raise RuntimeError(f"Order {self.order_type} untuk {symbol} tidak terisi (filled=0).")
 
-        fill_price = float(order.get("average") or order.get("price") or expected_entry)
-        notional = float(order.get("cost") or (filled_qty * fill_price))
+        fill_price = avg_opt if (avg_opt and avg_opt > 0) else expected_entry
+        notional = cost_opt if (cost_opt and cost_opt > 0) else (filled_qty * fill_price)
         fee_info = order.get("fee") or {}
         fee_cost = float(fee_info.get("cost") or (notional * self.fee_rate))
         if fee_info.get("currency") and fee_info.get("currency") != "USDT":
@@ -928,19 +1004,53 @@ class ExecutionBroker:
             self.cancel_protective_orders(symbol, sl_order_id=sl_order_id, tp_order_id=tp_order_id)
 
         client = self._get_exchange_client()
-        precise_qty = self._format_amount(client, symbol, qty)
-        order = self._submit_exchange_order(
-            client=client,
-            symbol=symbol,
-            side=order_side,
-            precise_qty=precise_qty,
-            ref_price=raw_exit_price,
-            client_order_id=client_oid,
-            reduce_only=(self.market_type == "futures"),
-        )
-        filled_qty = float(order.get("filled") or order.get("amount") or precise_qty)
-        fill_price = float(order.get("average") or order.get("price") or expected_exit)
-        notional = float(order.get("cost") or (filled_qty * fill_price))
+        ex_symbol = self._exchange_symbol(client, symbol)
+        precise_qty = self._format_amount(client, ex_symbol, qty)
+        try:
+            order = self._submit_exchange_order(
+                client=client,
+                symbol=ex_symbol,
+                side=order_side,
+                precise_qty=precise_qty,
+                ref_price=raw_exit_price,
+                client_order_id=client_oid,
+                reduce_only=(self.market_type == "futures"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_l = str(exc).lower()
+            is_missing_pos_err = any(
+                tok in err_l
+                for tok in ("insufficient", "170131", "110017", "position is zero", "reduceonly", "reduce_only", "zero")
+            )
+            if is_missing_pos_err and not self._exchange_has_open_position(client, ex_symbol, symbol, clean_pos_side):
+                logger.warning(
+                    "Exchange holds 0 open position for %s (%s); closing stale local record cleanly.",
+                    ex_symbol,
+                    exc,
+                )
+                return OrderExecutionResult(
+                    broker_mode=self.mode,
+                    exchange=self.active_exchange_name,
+                    symbol=symbol,
+                    side=order_side,
+                    qty=qty,
+                    fill_price=raw_exit_price,
+                    notional=qty * raw_exit_price,
+                    fee=0.0,
+                    slippage_cost=0.0,
+                    exchange_order_id="",
+                    client_order_id=client_oid,
+                    order_type=self.order_type,
+                    status="PHANTOM_SYNC_CLOSED",
+                    note="Posisi di bursa sudah 0 — catatan lokal disinkronkan/ditutup bersih.",
+                )
+            raise
+
+        filled_qty, avg_opt, cost_opt = self._resolve_order_filled(client, ex_symbol, order, precise_qty)
+        if filled_qty <= 0.0:
+            filled_qty = precise_qty
+        fill_price = avg_opt if (avg_opt and avg_opt > 0) else expected_exit
+        notional = cost_opt if (cost_opt and cost_opt > 0) else (filled_qty * fill_price)
         fee_info = order.get("fee") or {}
         fee_cost = float(fee_info.get("cost") or (notional * self.fee_rate))
         if fee_info.get("currency") and fee_info.get("currency") != "USDT":
@@ -1038,12 +1148,13 @@ class ExecutionBroker:
 
         is_short = str(pos_side).upper() == "SHORT"
         close_side = "buy" if is_short else "sell"
+        ex_symbol = self._exchange_symbol(client, symbol)
         sl_id = ""
         try:
-            p_qty = self._format_amount(client, symbol, qty)
-            stop_px = self._format_price(client, symbol, stop_loss)
+            p_qty = self._format_amount(client, ex_symbol, qty)
+            stop_px = self._format_price(client, ex_symbol, stop_loss)
             limit_px = self._format_price(
-                client, symbol, stop_loss * (1.004 if is_short else 0.996)
+                client, ex_symbol, stop_loss * (1.004 if is_short else 0.996)
             )
             cid = self._new_client_order_id(symbol, "SL")
             params: dict[str, Any] = {
@@ -1058,7 +1169,7 @@ class ExecutionBroker:
             else:
                 ord_type = "STOP_LOSS_LIMIT"
 
-            order = client.create_order(symbol, ord_type, close_side, p_qty, limit_px, params)
+            order = client.create_order(ex_symbol, ord_type, close_side, p_qty, limit_px, params)
             sl_id = str(order.get("id", ""))
             logger.info(
                 "Placed exchange-native %s SL order %s for %s @ %.4f",
@@ -1078,11 +1189,12 @@ class ExecutionBroker:
         client = self._get_exchange_client()
         if not hasattr(client, "cancel_order"):
             return
+        ex_symbol = self._exchange_symbol(client, symbol)
         for oid in (sl_order_id, tp_order_id):
             if not oid:
                 continue
             try:
-                client.cancel_order(oid, symbol)
+                client.cancel_order(oid, ex_symbol)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Cancel protective order %s (%s) ignored: %s", oid, symbol, exc)
 

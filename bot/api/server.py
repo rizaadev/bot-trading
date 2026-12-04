@@ -672,6 +672,8 @@ def create_app(
             trade = await engine.manual_close_position(sym)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"Gagal menutup {sym}: {exc}") from exc
         summary = await asyncio.to_thread(engine.get_portfolio_summary, False)
         await ws_manager.broadcast({"type": "position_closed", "data": {"symbol": sym, "trade": trade, "summary": summary}})
         return {"trade": trade, "summary": summary}

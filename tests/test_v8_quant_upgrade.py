@@ -908,6 +908,75 @@ def test_fx_aware_backtester_idr_equity():
     assert all(t["qty"] > 50.0 for t in rep.trades)
 
 
+def test_bybit_futures_symbol_mapping_and_unfilled_ioc_protection():
+    from bot.broker.execution import ExecutionBroker
+
+    class FakeBybitFutures:
+        markets = {"BTC/USDT:USDT": {"limits": {"amount": {"min": 0.001}, "cost": {"min": 5.0}}}}
+
+        def __init__(self, fill_ioc=True, fail_close=False):
+            self.created = []
+            self.fill_ioc = fill_ioc
+            self.fail_close = fail_close
+
+        def fetch_order_book(self, sym, depth=5):
+            return {"bids": [[50000.0, 2.0]], "asks": [[50001.0, 2.0]]}
+
+        def create_order(self, sym, ord_type, side, amount, price=None, params=None):
+            self.created.append((sym, ord_type, side, amount, params))
+            if self.fail_close and side == "sell":
+                raise RuntimeError('bybit {"retCode":170131,"retMsg":"Insufficient balance."}')
+            if params and params.get("timeInForce") == "PostOnly":
+                raise RuntimeError("postonly rejected")
+            if params and params.get("timeInForce") == "GTC":
+                return {"id": "ord_gtc_1", "status": "open", "filled": 0.0, "amount": amount, "average": 50000.0}
+            if params and params.get("timeInForce") == "IOC":
+                return {
+                    "id": "ord_ioc_1",
+                    "status": "closed" if self.fill_ioc else "canceled",
+                    "filled": amount if self.fill_ioc else 0.0,
+                    "amount": amount,
+                    "average": 50001.0,
+                }
+            return {"id": "ord_std_1", "status": "closed", "filled": amount, "amount": amount, "average": 50001.0}
+
+        def fetch_positions(self, symbols=None):
+            return [{"symbol": "BTC/USDT:USDT", "contracts": 0.0, "info": {"size": "0"}}]
+
+    # 1. Futures must route BTC/USDT -> BTC/USDT:USDT and reject explicit filled=0.0 IOC
+    fake_unfilled = FakeBybitFutures(fill_ioc=False)
+    broker = ExecutionBroker(
+        mode="EXCHANGE_TESTNET",
+        testnet_exchange="bybit",
+        api_key="k",
+        api_secret="s",
+        market_type="futures",
+        order_type="SMART_MAKER",
+        enable_exchange_native_sl_tp=False,
+        injected_client=fake_unfilled,
+        smart_maker_wait_sec=0.0,
+    )
+    with pytest.raises(RuntimeError, match="filled=0"):
+        broker.execute_entry("LONG", "BTC/USDT", 0.02, 50000.0, 50000.0, 0.5, 0.1)
+    assert any(c[0] == "BTC/USDT:USDT" for c in fake_unfilled.created)
+
+    # 2. Closing a stale phantom position when exchange confirms 0 contracts must settle cleanly
+    fake_phantom = FakeBybitFutures(fail_close=True)
+    broker2 = ExecutionBroker(
+        mode="EXCHANGE_TESTNET",
+        testnet_exchange="bybit",
+        api_key="k",
+        api_secret="s",
+        market_type="futures",
+        order_type="LIMIT_IOC",
+        enable_exchange_native_sl_tp=False,
+        injected_client=fake_phantom,
+    )
+    res = broker2.execute_exit("LONG", "BTC/USDT", 0.02, 50000.0, 50000.0, 0.5, 0.1)
+    assert res.status == "PHANTOM_SYNC_CLOSED"
+
+
+
 
 
 
