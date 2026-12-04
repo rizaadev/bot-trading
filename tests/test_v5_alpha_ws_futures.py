@@ -540,7 +540,7 @@ def test_api_v5_settings_and_health(tmp_path: Path):
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "7.1"
+        assert h.json()["version"] == "7.3"
 
         upd = client.put(
             "/api/settings",

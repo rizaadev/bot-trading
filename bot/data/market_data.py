@@ -233,22 +233,25 @@ class MarketDataService:
             asks_out = []
             bid_usd = 0.0
             ask_usd = 0.0
-            for lvl in raw_bids[:n_levels]:
+            metric_cap = max(50, n_levels)
+            for idx, lvl in enumerate(raw_bids[:metric_cap]):
                 if len(lvl) < 2:
                     continue
                 px, qty = float(lvl[0]), float(lvl[1])
                 if px > 0 and qty > 0:
                     usd = px * qty
                     bid_usd += usd
-                    bids_out.append({"price": round(px, 6), "qty": round(qty, 6), "usd": round(usd, 2)})
-            for lvl in raw_asks[:n_levels]:
+                    if len(bids_out) < n_levels:
+                        bids_out.append({"price": round(px, 6), "qty": round(qty, 6), "usd": round(usd, 2)})
+            for idx, lvl in enumerate(raw_asks[:metric_cap]):
                 if len(lvl) < 2:
                     continue
                 px, qty = float(lvl[0]), float(lvl[1])
                 if px > 0 and qty > 0:
                     usd = px * qty
                     ask_usd += usd
-                    asks_out.append({"price": round(px, 6), "qty": round(qty, 6), "usd": round(usd, 2)})
+                    if len(asks_out) < n_levels:
+                        asks_out.append({"price": round(px, 6), "qty": round(qty, 6), "usd": round(usd, 2)})
 
             best_bid = bids_out[0]["price"] if bids_out else 0.0
             best_ask = asks_out[0]["price"] if asks_out else 0.0
@@ -273,10 +276,11 @@ class MarketDataService:
             }
 
         if not self.offline_mode:
+            fetch_cap = max(50, n_levels)
             for ex_id in self._exchange_order():
                 try:
                     client = self._get_client(ex_id)
-                    ob = client.fetch_order_book(sym, limit=n_levels)
+                    ob = client.fetch_order_book(sym, limit=fetch_cap)
                     bids = ob.get("bids") or []
                     asks = ob.get("asks") or []
                     if bids and asks:

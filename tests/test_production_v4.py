@@ -167,7 +167,7 @@ def test_auth_pbkdf2_session_rate_limit_and_api_enforcement(tmp_path: Path):
         assert client.get("/api/status").status_code == 200
         r_ops = client.get("/api/ops/health")
         assert r_ops.status_code == 200
-        assert r_ops.json()["version"] == "7.1"
+        assert r_ops.json()["version"] == "7.3"
 
         r_bk = client.post("/api/ops/backup")
         assert r_bk.status_code == 200

@@ -379,7 +379,7 @@ def test_api_v7_static_assets_no_resize_observer_on_canvas(tmp_path: Path):
     app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
     with TestClient(app) as client:
         h = client.get("/api/health").json()
-        assert h["version"] == "7.1"
+        assert h["version"] == "7.3"
         html = client.get("/").text
         assert "Octaviq Quant Terminal" in html
         assert "btnThemeToggle" in html

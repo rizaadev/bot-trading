@@ -270,7 +270,7 @@ def test_api_v6_scanner_settings_and_futures_key_routing(tmp_path: Path):
     with TestClient(app) as client:
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "7.1"
+        assert h.json()["version"] == "7.3"
 
         upd = client.put(
             "/api/settings",

@@ -1,4 +1,4 @@
-"""FastAPI backend serving REST endpoints, WebSocket stream, and the Octaviq v7.1 dashboard."""
+"""FastAPI backend serving REST endpoints, WebSocket stream, and the Octaviq v7.3 dashboard."""
 
 from __future__ import annotations
 
@@ -155,7 +155,7 @@ def create_app(
     notifier_http_client: Any | None = None,
     auth_enabled: bool | None = None,
 ) -> FastAPI:
-    """Construct the FastAPI application with all Octaviq v7.1 Production services wired together."""
+    """Construct the FastAPI application with all Octaviq v7.3 Production services wired together."""
     cfg = config or load_config()
     cfg.ensure_dirs()
 
@@ -300,8 +300,8 @@ def create_app(
         await engine.shutdown()
 
     app = FastAPI(
-        title="Octaviq v7.1 — Production Hybrid AI Crypto Trading Terminal",
-        version="7.1.0",
+        title="Octaviq v7.3 — Production Hybrid AI Crypto Trading Terminal",
+        version="7.3.0",
         description="Dynamic Scanner, Correlation Guard, Smart Maker, Perpetual Futures & 2-Way Telegram",
         lifespan=lifespan,
     )
@@ -470,7 +470,7 @@ def create_app(
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "7.1",
+            "version": "7.3",
             "auth_enabled": auth_manager.is_enforced,
             "mode": (
                 "PAPER_TRADING"

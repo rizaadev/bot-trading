@@ -305,7 +305,7 @@ def export_weekly_journal_markdown(
     """Render a comprehensive Markdown trading journal report in Bahasa Indonesia."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
-        f"# Jurnal Evaluasi Trading — Octaviq v7.1",
+        f"# Jurnal Evaluasi Trading — Octaviq v7.3",
         f"_Dibuat otomatis pada {now_str}_",
         "",
         "## 1. Ringkasan Portofolio",

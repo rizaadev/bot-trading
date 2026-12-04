@@ -1,4 +1,4 @@
-"""Application configuration and persistent .env helpers (Octaviq v7.1 Production)."""
+"""Application configuration and persistent .env helpers (Octaviq v7.3 Production)."""
 
 from __future__ import annotations
 

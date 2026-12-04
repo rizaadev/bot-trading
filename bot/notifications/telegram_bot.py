@@ -1,4 +1,4 @@
-"""2-Way Telegram Remote Control Bot (Octaviq v7.1): strictly authorized operator commands."""
+"""2-Way Telegram Remote Control Bot (Octaviq v7.3): strictly authorized operator commands."""
 
 from __future__ import annotations
 

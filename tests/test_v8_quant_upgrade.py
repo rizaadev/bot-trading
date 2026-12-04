@@ -483,3 +483,67 @@ def test_monte_carlo_sample_paths_and_motion_ui(tmp_path):
         assert "octaviq_motion_reduced" in html
 
 
+@pytest.mark.asyncio
+async def test_deterministic_gates_block_before_llm_quota(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    cfg = BotConfig(
+        data_dir=tmp_path / "gate_order",
+        auth_enabled=False,
+        max_open_positions=1,
+        watchlist="BTC/USDT",
+    )
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    eng = app.state.engine
+
+    # Seed 1 open position with wide SL/TP so it stays open across Step 1 and blocks BTC/USDT BEFORE LLM call
+    eng.db.upsert_position(
+        symbol="ETH/USDT",
+        qty=1.0,
+        entry_price=3000.0,
+        stop_loss=100.0,
+        take_profit=999999.0,
+        tp1_price=999999.0,
+        highest_price=3000.0,
+        atr_at_entry=50.0,
+    )
+
+    llm_calls = []
+
+    def _spy_validate(*args, **kwargs):
+        llm_calls.append(kwargs.get("symbol"))
+        raise AssertionError("LLM validator should NOT be called when slot/correlation/breaker blocks entry")
+
+    monkeypatch.setattr(eng.gemini_validator, "validate_signal", _spy_validate)
+    monkeypatch.setattr(
+        eng.model_manager,
+        "predict_latest",
+        lambda sym, tf, df, auto_train=True: SimpleNamespace(
+            prob_up=0.72,
+            lgbm_prob=0.72,
+            xgb_prob=0.72,
+            ensemble_prob=0.72,
+            meta_confidence=0.8,
+            calibrated=True,
+            regime="TRENDING_UP",
+            active_strategy="TREND_FOLLOWING",
+            regime_size_factor=1.0,
+            effective_buy_threshold=0.55,
+            effective_sell_threshold=0.42,
+            signal="BUY",
+            confidence=0.72,
+            atr=500.0,
+            price=65000.0,
+            bar_timestamp=int(df["timestamp"].iloc[-1]),
+            technicals={"close": 65000.0, "rsi_14": 58.0},
+            model_metrics={"oos_roc_auc": 0.65, "oos_accuracy": 0.62, "usable_samples": 300},
+        ),
+    )
+
+    res = await eng.run_cycle(symbols=["BTC/USDT"], log_neutral=False, force_ai=False)
+    assert llm_calls == []
+    assert any(e.get("action") == "RISK_BLOCKED" for e in res["events"])
+    assert res["summary"]["quant_telemetry"]["funnel"]["rejections"].get("MAX_POSITIONS", 0) >= 1
+
+
+

@@ -1,4 +1,4 @@
-"""Async real-time trading orchestrator (Octaviq v7.1: Ensemble, Derivatives, Drift, Alerts, Testnet)."""
+"""Async real-time trading orchestrator (Octaviq v7.3: Bayesian Fusion, EV/Kelly, Vetting, Crew, Testnet)."""
 
 from __future__ import annotations
 
@@ -683,7 +683,7 @@ class PaperTradingEngine:
         )
         return {
             "status": "ok",
-            "version": "7.1",
+            "version": "7.3",
             "uptime_sec": int(now - self.started_at),
             "heartbeat_age_sec": round(now - self.last_heartbeat_at, 1),
             "last_cycle_at": self.last_cycle_at,
@@ -1290,7 +1290,7 @@ class PaperTradingEngine:
                 events.append({"symbol": sym, "action": close_action, "trade": trade_info})
                 continue
 
-            # Case B: Flat & ML+Bayes emits BUY (LONG) or SELL (Futures SHORT) -> vetting -> EV -> Gemini -> Risk -> enter
+            # Case B: Flat & ML+Bayes emits BUY (LONG) or SELL (Futures SHORT) -> deterministic guards -> LLM -> enter
             can_open_short = (
                 self.config.market_type == "futures"
                 and self.config.enable_short_selling
@@ -1305,11 +1305,32 @@ class PaperTradingEngine:
                     events.append({"symbol": sym, "action": "STALE_DATA_BLOCKED", "reason": fresh_msg})
                     continue
 
-                state_pre = self.db.get_account_state()
-                cool_ok, cool_msg = self._check_loss_cooldown(state_pre)
+                state = self.db.get_account_state()
+                cool_ok, cool_msg = self._check_loss_cooldown(state)
                 if not cool_ok:
                     self.funnel_tracker.record_rejection("LOSS_COOLDOWN")
                     events.append({"symbol": sym, "action": "LOSS_COOLDOWN_BLOCKED", "reason": cool_msg})
+                    continue
+
+                current_positions = self.db.get_positions()
+                equity = self._compute_equity(state["cash"], current_positions)
+                breaker_ok, breaker_msg = self.risk_manager.check_circuit_breakers(
+                    equity=equity,
+                    peak_equity=max(state["peak_equity"], equity),
+                    day_start_equity=state["day_start_equity"],
+                    kill_switch=state["kill_switch"],
+                )
+                if not breaker_ok:
+                    self.funnel_tracker.record_rejection("CIRCUIT_BREAKER")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, breaker_msg)
+                    events.append({"symbol": sym, "action": "RISK_BLOCKED", "reason": breaker_msg})
+                    continue
+
+                if len(current_positions) >= self.risk_manager.params.max_open_positions:
+                    slot_msg = f"Batas maksimum posisi terbuka ({self.risk_manager.params.max_open_positions}) sudah tercapai."
+                    self.funnel_tracker.record_rejection("MAX_POSITIONS")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, slot_msg)
+                    events.append({"symbol": sym, "action": "RISK_BLOCKED", "reason": slot_msg})
                     continue
 
                 if not crew_sel.allowed:
@@ -1332,6 +1353,25 @@ class PaperTradingEngine:
                     continue
                 self.funnel_tracker.record_stage("ev_pass")
 
+                returns_by_symbol = {
+                    s_key: np.log(s_df["close"] / s_df["close"].shift(1)).dropna()
+                    for s_key, s_df in ohlcv_by_symbol.items()
+                    if s_df is not None and len(s_df) >= 25
+                }
+                corr_guard = self.risk_manager.evaluate_correlation_and_heat(
+                    candidate_symbol=sym,
+                    candidate_side=entry_pos_side,
+                    candidate_returns=returns_by_symbol.get(sym),
+                    open_positions=current_positions,
+                    returns_by_symbol=returns_by_symbol,
+                    equity=equity,
+                )
+                if not corr_guard.allowed:
+                    self.funnel_tracker.record_rejection("CORRELATION_BLOCKED")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, corr_guard.reason)
+                    events.append({"symbol": sym, "action": "CORRELATION_GUARD_BLOCKED", "reason": corr_guard.reason})
+                    continue
+
                 news = self.news_feed.fetch_recent_news(sym, limit=6)
                 env = self.gemini_validator.validate_signal(
                     symbol=sym,
@@ -1345,9 +1385,6 @@ class PaperTradingEngine:
                     ensemble_info=ensemble_info,
                     action_context="SHORT_ENTRY" if entry_pos_side == "SHORT" else "LONG_ENTRY",
                 )
-                state = self.db.get_account_state()
-                current_positions = self.db.get_positions()
-                equity = self._compute_equity(state["cash"], current_positions)
 
                 if env.result.decision == "VETO" or env.result.size_multiplier <= 0.0:
                     self.funnel_tracker.record_rejection("AI_VETOED")
@@ -1382,43 +1419,12 @@ class PaperTradingEngine:
                 self.funnel_tracker.record_stage("ai_approved")
                 self.pipeline_tracker.update("AI_VALIDATOR", "OK", sym, f"{env.result.decision} ({env.source})")
 
-                combined_mult = env.result.size_multiplier * ml_snap.regime_size_factor * crew_sel.size_multiplier
-                returns_by_symbol = {
-                    s_key: np.log(s_df["close"] / s_df["close"].shift(1)).dropna()
-                    for s_key, s_df in ohlcv_by_symbol.items()
-                    if s_df is not None and len(s_df) >= 25
-                }
-                corr_guard = self.risk_manager.evaluate_correlation_and_heat(
-                    candidate_symbol=sym,
-                    candidate_side=entry_pos_side,
-                    candidate_returns=returns_by_symbol.get(sym),
-                    open_positions=current_positions,
-                    returns_by_symbol=returns_by_symbol,
-                    equity=equity,
+                combined_mult = (
+                    env.result.size_multiplier
+                    * ml_snap.regime_size_factor
+                    * crew_sel.size_multiplier
+                    * corr_guard.size_multiplier
                 )
-                if not corr_guard.allowed:
-                    self.funnel_tracker.record_rejection("CORRELATION_BLOCKED")
-                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, corr_guard.reason)
-                    self.db.insert_ai_log(
-                        symbol=sym,
-                        timeframe=timeframe,
-                        ml_prob_up=eff_prob_up,
-                        ml_signal=eff_signal,
-                        decision=env.result.decision,
-                        sentiment_score=env.result.sentiment_score,
-                        confidence=env.result.confidence,
-                        size_multiplier=0.0,
-                        market_regime=env.result.market_regime,
-                        key_catalysts=env.result.key_catalysts,
-                        reasoning=f"{env.result.reasoning} [Correlation Guard: {corr_guard.reason}]",
-                        model_used=env.model_used,
-                        source=env.source,
-                        price=live_price,
-                        executed_action="CORRELATION_BLOCKED",
-                    )
-                    events.append({"symbol": sym, "action": "CORRELATION_GUARD_BLOCKED", "reason": corr_guard.reason})
-                    continue
-                combined_mult *= corr_guard.size_multiplier
 
                 side_win_prob = (1.0 - eff_prob_up) if entry_pos_side == "SHORT" else eff_prob_up
                 planner = (

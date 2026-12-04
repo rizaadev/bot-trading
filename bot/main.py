@@ -1,4 +1,4 @@
-"""CLI entrypoint to launch the Octaviq v7.1 Production Crypto Trading Terminal."""
+"""CLI entrypoint to launch the Octaviq v7.3 Production Crypto Trading Terminal."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def main() -> None:
     port = int(os.environ.get("BOT_PORT", "8000"))
     auth_state = f"ON ({cfg.auth_username})" if (cfg.auth_enabled and cfg.auth_password_hash) else "OFF"
     print(
-        f"\n>>> Octaviq v7.1 Production Terminal | http://{host}:{port}"
+        f"\n>>> Octaviq v7.3 Production Terminal | http://{host}:{port}"
         f" | Mode={cfg.execution_mode} | Auth={auth_state} | Log={log_path}\n"
     )
     uvicorn.run("bot.api.server:app", host=host, port=port, reload=False)
