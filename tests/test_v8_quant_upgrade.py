@@ -716,5 +716,177 @@ def test_settings_form_has_no_hidden_step_validation_trap():
     assert "s.quant_telemetry" not in drift_block
 
 
+def test_manual_trade_ticket_preview_and_execute(tmp_path):
+    from fastapi.testclient import TestClient
+
+    cfg = BotConfig(data_dir=tmp_path / "manual_ticket", auth_enabled=False, market_type="spot", enable_short_selling=False)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        # 1. Dry-run preview must NOT open a position or touch cash
+        prev = client.post(
+            "/api/positions/open",
+            json={"symbol": "BTC/USDT", "side": "LONG", "size_multiplier": 0.5, "dry_run": True},
+        )
+        assert prev.status_code == 200
+        p_data = prev.json()
+        assert p_data["dry_run"] is True
+        assert p_data["stop_loss"] < p_data["entry_price"] < p_data["take_profit"]
+        assert len(client.get("/api/positions").json()["positions"]) == 0
+
+        # 2. SHORT rejected on spot-only mode
+        bad_short = client.post(
+            "/api/positions/open",
+            json={"symbol": "BTC/USDT", "side": "SHORT", "size_multiplier": 0.5, "dry_run": False},
+        )
+        assert bad_short.status_code == 400
+
+        # 3. Live execution opens position & deducts cash
+        opened = client.post(
+            "/api/positions/open",
+            json={"symbol": "BTC/USDT", "side": "LONG", "size_multiplier": 0.5, "dry_run": False, "note": "Unit test"},
+        )
+        assert opened.status_code == 200
+        o_data = opened.json()
+        assert o_data["dry_run"] is False
+        assert o_data["summary"]["open_positions_count"] == 1
+
+        # 4. Non-crypto IDR stock opens safely on PAPER_LOCAL with FX-converted USD margin
+        idx_open = client.post(
+            "/api/positions/open",
+            json={"symbol": "BBCA.JK", "side": "LONG", "size_multiplier": 0.5, "dry_run": False},
+        )
+        assert idx_open.status_code == 200
+        idx_d = idx_open.json()
+        assert idx_d["broker_mode"] == "PAPER_LOCAL"
+        assert idx_d["quote_currency"] == "IDR"
+        assert idx_d["qty"] > 50.0  # Hundreds of IDR shares for USD risk budget
+
+
+def test_exchange_balance_sync_capital(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    cfg = BotConfig(
+        data_dir=tmp_path / "ex_sync",
+        auth_enabled=False,
+        execution_mode="EXCHANGE_TESTNET",
+        testnet_exchange="binance",
+        binance_testnet_api_key="test_k",
+        binance_testnet_api_secret="test_s",
+    )
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    eng = app.state.engine
+    eng.market_data.offline_mode = False
+    monkeypatch.setattr(
+        eng.broker,
+        "test_testnet_connection",
+        lambda: {
+            "connected": True,
+            "exchange": "binance",
+            "market_type": "spot",
+            "balances": {"USDT": {"total": 4321.50, "free": 4321.50}, "BTC": {"total": 0.05, "free": 0.05}},
+        },
+    )
+    with TestClient(app) as client:
+        res = client.post("/api/broker/sync-capital")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["synced"] is True
+        assert body["usdt_total"] == 4321.5
+        assert body["summary"]["cash"] == 4321.5
+        assert body["summary"]["initial_capital"] == 4321.5
+        assert body["summary"]["exchange_account"]["connected"] is True
+
+
+@pytest.mark.asyncio
+async def test_telegram_extended_commands_close_preset_macro_retrain(tmp_path):
+    cfg = BotConfig(data_dir=tmp_path / "tg_ext", auth_enabled=False, telegram_chat_id="12345")
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    eng = app.state.engine
+    tg = eng.telegram_bot
+
+    # Test /preset list & apply
+    list_txt = await tg.handle_text_command("12345", "/preset")
+    assert "all_weather" in list_txt and "idx_bluechips" in list_txt
+    apply_txt = await tg.handle_text_command("12345", "/preset all_weather")
+    assert "All-Weather Multi-Asset" in apply_txt
+    assert "NVDA" in eng.config.watchlist_symbols
+
+    # Test /macro
+    macro_txt = await tg.handle_text_command("12345", "/macro")
+    assert "MACRO CALENDAR" in macro_txt
+
+    # Open a manual position and test /close
+    await eng.manual_open_position("BTC/USDT", side="LONG", size_multiplier=0.5, dry_run=False)
+    assert len(eng.db.get_positions()) == 1
+    close_txt = await tg.handle_text_command("12345", "/close BTC/USDT")
+    assert "CLOSED BTC/USDT" in close_txt
+    assert len(eng.db.get_positions()) == 0
+
+
+def test_macro_calendar_guard_and_ui_hooks(tmp_path):
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+    from bot.quant.macro_calendar import evaluate_macro_event_guard
+
+    # Exact custom event in 10 minutes -> must block
+    now = datetime(2026, 12, 22, 14, 50, tzinfo=timezone.utc)
+    custom = [{"name": "Custom CPI Flash", "timestamp_utc": "2026-12-22T15:00:00+00:00", "region": "US"}]
+    blocked = evaluate_macro_event_guard("BTC/USDT", now_utc=now, enabled=True, blackout_minutes=30, custom_events=custom)
+    assert blocked.allowed is False
+    assert blocked.active_event["name"] == "Custom CPI Flash"
+    assert blocked.sl_tighten_factor < 1.0
+
+    # 45 minutes before -> allowed with tightened SL
+    approaching = evaluate_macro_event_guard(
+        "EUR/USD",
+        now_utc=datetime(2026, 12, 22, 14, 15, tzinfo=timezone.utc),
+        enabled=True,
+        blackout_minutes=30,
+        custom_events=custom,
+    )
+    assert approaching.allowed is True
+    assert approaching.sl_tighten_factor == 0.85
+
+    cfg = BotConfig(data_dir=tmp_path / "macro_api", auth_enabled=False)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        r = client.get("/api/macro/calendar?symbol=NVDA")
+        assert r.status_code == 200
+        assert "upcoming_events" in r.json()
+        html = client.get("/").text
+        for hook in ("manualTradeTicket", "liveOpsBar", "liveAiCooldownStrip", "liveMacroPill", "pfPresetStrip", "setMacroGuard"):
+            assert hook in html
+
+
+def test_fx_aware_backtester_idr_equity():
+    import numpy as np
+    import pandas as pd
+    from bot.data.market_data import generate_synthetic_ohlcv
+    from bot.engine.backtester import simulate_oos_backtest
+    from bot.features.indicators import build_feature_frame
+    from bot.risk.risk_manager import RiskParams
+
+    df = generate_synthetic_ohlcv(bars=360, start_price=6000.0, timeframe="1h", seed=7)
+    feat = build_feature_frame(df)
+    probs = pd.Series(np.nan, index=feat.index, dtype=float)
+    # Deterministic alternating signals in OOS tail
+    for idx in range(220, len(feat)):
+        probs.iloc[idx] = 0.65 if (idx // 10) % 2 == 0 else 0.35
+
+    rep = simulate_oos_backtest(
+        symbol="BBCA.JK",
+        timeframe="1h",
+        featured_df=feat,
+        oos_probabilities=probs,
+        initial_capital=10000.0,
+        risk_params=RiskParams(fee_rate=0.001, slippage_rate=0.0005),
+        fx_rate=1.0 / 16000.0,
+    )
+    assert rep.total_trades >= 1
+    assert 5000.0 <= rep.final_equity <= 20000.0
+    assert all(t["qty"] > 50.0 for t in rep.trades)
+
+
+
 
 

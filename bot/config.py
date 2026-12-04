@@ -162,6 +162,8 @@ class BotConfig(BaseSettings):
     whipsaw_sl_limit: int = Field(default=2, ge=1, le=10)
     whipsaw_cooldown_minutes: int = Field(default=90, ge=5, le=1440)
     enable_strategy_crew: bool = Field(default=True)
+    enable_macro_calendar_guard: bool = Field(default=True)
+    macro_blackout_minutes: int = Field(default=30, ge=5, le=180)
 
     # Notifications & 2-Way Remote Control (Telegram & Discord)
     telegram_bot_token: str = Field(default="")
@@ -458,6 +460,8 @@ class BotConfig(BaseSettings):
             "whipsaw_sl_limit": self.whipsaw_sl_limit,
             "whipsaw_cooldown_minutes": self.whipsaw_cooldown_minutes,
             "enable_strategy_crew": self.enable_strategy_crew,
+            "enable_macro_calendar_guard": self.enable_macro_calendar_guard,
+            "macro_blackout_minutes": self.macro_blackout_minutes,
             "telegram_configured": self.has_telegram,
             "telegram_chat_id": self.effective_telegram_chat_id(),
             "enable_telegram_commands": self.enable_telegram_commands,

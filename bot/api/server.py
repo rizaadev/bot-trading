@@ -27,6 +27,7 @@ from bot.api.schemas import (
     CycleRequest,
     KillSwitchRequest,
     LoginRequest,
+    ManualEntryRequest,
     OptimizerRequest,
     PasswordChangeRequest,
     PortfolioBacktestRequest,
@@ -56,6 +57,7 @@ from bot.ml.drift_monitor import ModelDriftMonitor
 from bot.ml.model import SignalModelManager
 from bot.ml.regime import detect_regime_from_row
 from bot.notifications.notifier import NotificationService
+from bot.quant.macro_calendar import evaluate_macro_event_guard
 from bot.risk.risk_manager import RiskManager, RiskParams
 from bot.security.auth import (
     SESSION_COOKIE_NAME,
@@ -515,6 +517,15 @@ def create_app(
         spec = resolve_instrument(symbol)
         return spec.to_dict()
 
+    @app.get("/api/macro/calendar")
+    async def get_macro_calendar(symbol: str | None = Query(default=None)) -> dict[str, Any]:
+        sym = _normalize_symbol(symbol) if symbol else None
+        return evaluate_macro_event_guard(
+            symbol=sym,
+            enabled=cfg.enable_macro_calendar_guard,
+            blackout_minutes=cfg.macro_blackout_minutes,
+        ).to_dict()
+
     @app.get("/api/market")
     async def get_market_chart(
         symbol: str = Query(default="BTC/USDT"),
@@ -636,6 +647,23 @@ def create_app(
     async def list_positions() -> dict[str, Any]:
         summary = await asyncio.to_thread(engine.get_portfolio_summary, False)
         return {"positions": summary["positions"]}
+
+    @app.post("/api/positions/open")
+    async def open_position_manual(req: ManualEntryRequest) -> dict[str, Any]:
+        sym = _normalize_symbol(req.symbol)
+        try:
+            res = await engine.manual_open_position(
+                symbol=sym,
+                side=req.side,
+                size_multiplier=req.size_multiplier,
+                dry_run=req.dry_run,
+                note=req.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return res
 
     @app.post("/api/positions/{symbol:path}/close")
     async def close_position(symbol: str) -> dict[str, Any]:
@@ -837,6 +865,7 @@ def create_app(
                     enriched = merge_btc_context_causal(enriched, btc_raw)
                 except Exception:  # noqa: BLE001
                     pass
+            fx_rate = await asyncio.to_thread(market_data.get_quote_to_usd, sym)
             report = await asyncio.to_thread(
                 run_walk_forward_backtest,
                 bt_model_mgr,
@@ -855,6 +884,7 @@ def create_app(
                 use_kelly,
                 use_crew,
                 use_bayes,
+                fx_rate,
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -917,9 +947,11 @@ def create_app(
 
         def _exec_portfolio() -> dict[str, Any]:
             sym_dfs = {}
+            fx_rates = {}
             for sym in symbols:
                 raw_df = market_data.fetch_ohlcv(sym, req.timeframe, req.bars, True, False)
                 sym_dfs[sym] = derivatives_service.enrich_ohlcv(raw_df, sym, req.timeframe, use_deriv)
+                fx_rates[sym] = market_data.get_quote_to_usd(sym)
             return run_portfolio_backtest(
                 model_manager=bt_mgr,
                 symbol_dfs=sym_dfs,
@@ -934,6 +966,7 @@ def create_app(
                 enable_kelly_sizing=use_kelly,
                 enable_strategy_crew=use_crew,
                 enable_bayesian_fusion=use_bayes,
+                fx_rates_by_symbol=fx_rates,
             )
 
         try:
@@ -996,6 +1029,7 @@ def create_app(
             enriched = await asyncio.to_thread(
                 derivatives_service.enrich_ohlcv, raw_df, sym, req.timeframe, use_deriv
             )
+            fx_rate = await asyncio.to_thread(market_data.get_quote_to_usd, sym)
             return await asyncio.to_thread(
                 run_walk_forward_optimizer,
                 opt_mgr,
@@ -1010,6 +1044,7 @@ def create_app(
                 cfg.enable_kelly_sizing if req.enable_kelly_sizing is None else bool(req.enable_kelly_sizing),
                 cfg.enable_strategy_crew if req.enable_strategy_crew is None else bool(req.enable_strategy_crew),
                 cfg.enable_bayesian_fusion if req.enable_bayesian_fusion is None else bool(req.enable_bayesian_fusion),
+                fx_rate,
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1088,6 +1123,17 @@ def create_app(
     @app.get("/api/broker/testnet/status")
     async def check_testnet_status() -> dict[str, Any]:
         return await asyncio.to_thread(broker.test_testnet_connection)
+
+    @app.post("/api/broker/sync-capital")
+    async def sync_exchange_capital() -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(engine.sync_capital_from_exchange_sync)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        await ws_manager.broadcast({"type": "summary", "data": res["summary"]})
+        return res
 
     @app.post("/api/broker/reconcile")
     async def reconcile_exchange_now() -> dict[str, Any]:

@@ -136,12 +136,14 @@ def _close_trade_dict(
     risk: RiskManager,
     part_entry_fee: float,
     part_margin: float | None = None,
+    fx_rate: float = 1.0,
 ) -> tuple[dict[str, Any], float, float]:
     """Compute exit proceeds, fee, and trade dictionary for full or partial exit."""
-    exit_price, exit_fee, _ = risk.apply_exit_costs(raw_exit_price, close_qty)
+    fx = max(1e-9, float(fx_rate or 1.0))
+    exit_price, exit_fee, _ = risk.apply_exit_costs(raw_exit_price, close_qty, fx_rate=fx)
     lev = max(1, int(pos.get("leverage", 1) or 1))
     margin_part = float(
-        part_margin if part_margin is not None else ((close_qty * pos["entry_price"]) / lev)
+        part_margin if part_margin is not None else ((close_qty * pos["entry_price"] * fx) / lev)
     )
     pnl, pnl_pct = risk.compute_pnl(
         side="LONG",
@@ -151,6 +153,7 @@ def _close_trade_dict(
         entry_fee=part_entry_fee,
         exit_fee=exit_fee,
         margin_used=margin_part,
+        fx_rate=fx,
     )
     proceeds = max(0.0, margin_part + part_entry_fee + pnl)
     trade = {
@@ -187,10 +190,14 @@ def run_portfolio_backtest(
     enable_kelly_sizing: bool = False,
     enable_strategy_crew: bool = False,
     enable_bayesian_fusion: bool = False,
+    fx_rates_by_symbol: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Simulate a shared-capital multi-asset portfolio strictly out-of-sample."""
+    from bot.data.instruments import resolve_instrument
+
     if not symbol_dfs:
         raise ValueError("Minimal 1 simbol diperlukan untuk Portfolio Backtest.")
+    fx_map = {str(k).upper().strip(): max(1e-9, float(v or 1.0)) for k, v in (fx_rates_by_symbol or {}).items()}
 
     base_rp = risk_params or RiskParams()
     risk = RiskManager(
@@ -220,13 +227,14 @@ def run_portfolio_backtest(
     first_oos_timestamps: list[int] = []
 
     for sym_u, raw_df in dedup_map.items():
+        use_btc = btc_ref_df if (sym_u != "BTC/USDT" and resolve_instrument(sym_u).asset_class == "crypto") else None
         wf = model_manager.train_walk_forward(
             symbol=sym_u,
             timeframe=timeframe,
             ohlcv_df=raw_df,
             n_splits=n_splits,
             save=False,
-            btc_df=btc_ref_df if sym_u != "BTC/USDT" else None,
+            btc_df=use_btc,
         )
         valid_mask = wf.oos_probabilities.notna()
         if valid_mask.sum() < 15:
@@ -332,6 +340,7 @@ def run_portfolio_backtest(
                 risk,
                 pos["entry_fee"],
                 part_margin=float(pos.get("margin_used", 0.0)),
+                fx_rate=fx_map.get(sym_u, 1.0),
             )
             cash += proceeds
             total_fees += exit_fee
@@ -349,7 +358,7 @@ def run_portfolio_backtest(
                 bar_atr = cand["atr"]
                 cur_equity = cash + sum(
                     float(p.get("margin_used", 0.0))
-                    + (float(aligned[s].loc[ts_ms, "open"]) - p["entry_price"]) * p["qty"]
+                    + (float(aligned[s].loc[ts_ms, "open"]) - p["entry_price"]) * p["qty"] * fx_map.get(s, 1.0)
                     for s, p in positions.items()
                 )
                 plan = risk.plan_long_entry(
@@ -368,6 +377,7 @@ def run_portfolio_backtest(
                     sl_mult_factor=cand.get("sl_mult_factor", 1.0),
                     tp_mult_factor=cand.get("tp_mult_factor", 1.0),
                     tp1_mult_factor=cand.get("tp1_mult_factor", 1.0),
+                    fx_rate=fx_map.get(sym_u, 1.0),
                 )
                 if plan.approved:
                     cash -= plan.margin_required + plan.fee
@@ -416,6 +426,7 @@ def run_portfolio_backtest(
                     risk,
                     pos["entry_fee"],
                     part_margin=float(pos.get("margin_used", 0.0)),
+                    fx_rate=fx_map.get(sym_u, 1.0),
                 )
                 cash += proceeds
                 total_fees += exit_fee
@@ -448,6 +459,7 @@ def run_portfolio_backtest(
                         risk,
                         part_fee,
                         part_margin=part_margin,
+                        fx_rate=fx_map.get(sym_u, 1.0),
                     )
                     cash += proceeds
                     total_fees += exit_fee
@@ -470,6 +482,7 @@ def run_portfolio_backtest(
                     risk,
                     pos["entry_fee"],
                     part_margin=float(pos.get("margin_used", 0.0)),
+                    fx_rate=fx_map.get(sym_u, 1.0),
                 )
                 cash += proceeds
                 total_fees += exit_fee
@@ -488,6 +501,7 @@ def run_portfolio_backtest(
                     risk,
                     pos["entry_fee"],
                     part_margin=float(pos.get("margin_used", 0.0)),
+                    fx_rate=fx_map.get(sym_u, 1.0),
                 )
                 cash += proceeds
                 total_fees += exit_fee
@@ -521,6 +535,7 @@ def run_portfolio_backtest(
                     risk,
                     pos["entry_fee"],
                     part_margin=float(pos.get("margin_used", 0.0)),
+                    fx_rate=fx_map.get(sym_u, 1.0),
                 )
                 cash += proceeds
                 total_fees += exit_fee
@@ -529,7 +544,7 @@ def run_portfolio_backtest(
         # 4. Mark-to-market portfolio equity & Equal-Weight Buy & Hold benchmark
         pos_value = sum(
             float(pos.get("margin_used", 0.0))
-            + (float(aligned[sym_u].loc[ts_ms, "close"]) - pos["entry_price"]) * pos["qty"]
+            + (float(aligned[sym_u].loc[ts_ms, "close"]) - pos["entry_price"]) * pos["qty"] * fx_map.get(sym_u, 1.0)
             for sym_u, pos in positions.items()
         )
         equity = cash + pos_value
@@ -715,6 +730,7 @@ def run_walk_forward_optimizer(
     enable_kelly_sizing: bool = False,
     enable_strategy_crew: bool = False,
     enable_bayesian_fusion: bool = False,
+    fx_rate: float = 1.0,
 ) -> dict[str, Any]:
     """Optimize risk/threshold hyperparameters on OOS optimization slice & validate on unseen holdout."""
     from bot.engine.backtester import simulate_oos_backtest
@@ -780,6 +796,7 @@ def run_walk_forward_optimizer(
                         enable_kelly_sizing=enable_kelly_sizing,
                         enable_strategy_crew=enable_strategy_crew,
                         enable_bayesian_fusion=enable_bayesian_fusion,
+                        fx_rate=fx_rate,
                     )
                     calmar_like = rep.total_return_pct / max(rep.max_drawdown_pct, 2.0)
                     trade_penalty = 2.0 if rep.total_trades < 4 else 0.0
@@ -825,6 +842,7 @@ def run_walk_forward_optimizer(
         enable_kelly_sizing=enable_kelly_sizing,
         enable_strategy_crew=enable_strategy_crew,
         enable_bayesian_fusion=enable_bayesian_fusion,
+        fx_rate=fx_rate,
     )
 
     gen_warning = bool(

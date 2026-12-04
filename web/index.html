@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=7.6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7.7" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -283,6 +283,23 @@
             </div>
           </section>
 
+          <!-- Bar Status Langsung: Saldo Bursa Testnet/Live + Cooldown AI + Macro Calendar -->
+          <section id="liveOpsBar" class="live-ops-bar">
+            <div id="exchangeBalanceCard" class="ops-pill-group hidden">
+              <span id="exBalModeBadge" class="stamp stamp-pos">TESTNET</span>
+              <span id="exBalText" class="mono small">USDT Free: -- · Total: --</span>
+              <button id="btnSyncExchangeCapital" type="button" class="btn btn-xs btn-secondary" title="Sinkronkan kas lokal dari saldo USDT bursa aktif">Sync Saldo</button>
+            </div>
+            <div class="ops-pill-group">
+              <span class="ops-mini-lbl mono">AI CHAIN:</span>
+              <div id="liveAiCooldownStrip" class="ops-chip-row mono"></div>
+            </div>
+            <div class="ops-pill-group ops-pill-right">
+              <span id="liveMacroPill" class="stamp stamp-pos" title="Macro Economic Calendar Guard">MACRO: AMAN</span>
+              <span id="liveMacroNext" class="mono small text-muted">--</span>
+            </div>
+          </section>
+
           <!-- Kartu Utama Grafik Candlestick Lebar Penuh -->
           <section class="pane-block">
             <div class="chart-bar">
@@ -320,6 +337,27 @@
                 <button id="btnRefreshChart" class="btn btn-ghost btn-sm btn-icon" type="button" title="Muat ulang grafik" aria-label="Muat ulang grafik">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
                 </button>
+              </div>
+            </div>
+
+            <!-- Tiket Open Posisi Manual 1-Klik (Dijaga RiskManager SL/TP1/TP2 Otomatis) -->
+            <div id="manualTradeTicket" class="manual-ticket-bar">
+              <div class="ticket-controls">
+                <span class="ticket-title mono">MANUAL TICKET</span>
+                <select id="manualSideSelect" class="select-input select-xs mono" aria-label="Arah Posisi Manual">
+                  <option value="LONG">BUY / LONG</option>
+                  <option value="SHORT">SELL / SHORT (Futures)</option>
+                </select>
+                <select id="manualSizeSelect" class="select-input select-xs mono" aria-label="Skala Porsi Risiko">
+                  <option value="0.25">25% Porsi</option>
+                  <option value="0.5">50% Porsi</option>
+                  <option value="1" selected>100% Porsi</option>
+                </select>
+                <button id="btnManualPreview" type="button" class="btn btn-secondary btn-sm">Preview SL/TP</button>
+                <button id="btnManualOpen" type="button" class="btn btn-primary btn-sm">Open Posisi</button>
+              </div>
+              <div id="manualTicketPreview" class="ticket-preview mono small text-muted">
+                Klik <strong>Preview SL/TP</strong> untuk simulasi qty, SL, TP1, TP2 &amp; risiko ($) otomatis dari RiskManager.
               </div>
             </div>
 
@@ -785,9 +823,18 @@
               <form id="portfolioForm" class="pane-body">
                 <div class="form-grid">
                   <label style="grid-column: span 2;">
-                    <span>DAFTAR KOIN (PISAHKAN KOMA)</span>
+                    <span>DAFTAR INSTRUMEN MULTI-ASET (PISAHKAN KOMA)</span>
                     <input id="pfSymbols" type="text" class="text-input mono" value="BTC/USDT,ETH/USDT,SOL/USDT" />
                   </label>
+                  <div class="preset-strip" id="pfPresetStrip" style="grid-column: 1 / -1;">
+                    <span class="preset-label mono">PRESET PORTOFOLIO:</span>
+                    <button type="button" class="btn btn-xs preset-btn" data-pf-preset="BTC/USDT,ETH/USDT,SOL/USDT">Crypto Core</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-pf-preset="BTC/USDT,ETH/USDT,SOL/USDT,PAXG/USDT">Crypto + Emas</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-pf-preset="NVDA,AAPL,MSFT,SPY">Saham AS &amp; ETF</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-pf-preset="EUR/USD,GBP/USD,XAU/USD,WTI/USD">Forex &amp; Emas/Oil</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-pf-preset="BBCA.JK,BBRI.JK,BMRI.JK,TLKM.JK">Saham IDX</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-pf-preset="BTC/USDT,PAXG/USDT,SPY,NVDA,XAU/USD">All-Weather Mix</button>
+                  </div>
                   <label>
                     <span>TIMEFRAME</span>
                     <select id="pfTimeframe" class="select-input mono">
@@ -1729,6 +1776,16 @@
                       <input id="setWhipsawCooldown" type="number" class="text-input mono" step="5" min="5" max="1440" value="90" />
                     </label>
                   </div>
+                  <div class="two-col">
+                    <label class="switch-row" style="align-self:end;padding-bottom:6px;">
+                      <input id="setMacroGuard" type="checkbox" class="switch-input" checked />
+                      <span>Aktifkan Macro Economic Calendar Guard (FOMC, CPI, NFP, BI-Rate)</span>
+                    </label>
+                    <label>
+                      <span>JENDELA BLACKOUT MAKRO (± MENIT)</span>
+                      <input id="setMacroBlackoutMin" type="number" class="text-input mono" step="5" min="5" max="180" value="30" />
+                    </label>
+                  </div>
                 </div>
               </section>
             </div>
@@ -1941,7 +1998,7 @@
 
   <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/static/sentinel.js?v=7.6"></script>
-  <script src="/static/app.js?v=7.6"></script>
+  <script src="/static/sentinel.js?v=7.7"></script>
+  <script src="/static/app.js?v=7.7"></script>
 </body>
 </html>

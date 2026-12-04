@@ -163,7 +163,11 @@ class TelegramCommandBot:
                 "• <code>/funnel</code> — Statistik Decision Funnel &amp; penolakan\n"
                 "• <code>/health</code> — Watchdog 24×7, heartbeat, DB &amp; konektivitas\n"
                 "• <code>/positions</code> — Daftar posisi terbuka + uPnL\n"
+                "• <code>/close BTC/USDT</code> atau <code>/close all</code> — Tutup posisi manual\n"
                 "• <code>/pnl</code> — Win rate, Profit Factor, Realized PnL\n"
+                "• <code>/preset</code> atau <code>/preset all_weather</code> — Ganti preset multi-aset\n"
+                "• <code>/macro</code> — Jadwal Macro Calendar &amp; status blackout\n"
+                "• <code>/retrain</code> — Latih ulang model watchlist aktif\n"
                 "• <code>/scan</code> — Scan top koin likuid &amp; momentum\n"
                 "• <code>/cycle</code> — Jalankan 1 siklus analisa sekarang\n"
                 "• <code>/resume</code> — Aktifkan loop bot 24×7\n"
@@ -327,6 +331,99 @@ class TelegramCommandBot:
                 "<b>Octaviq // KILL-SWITCH RELEASED</b>\n"
                 "Kill-Switch dinonaktifkan. Kirim <code>/resume</code> untuk menyalakan loop trading."
             )
+
+        if cmd == "/close":
+            parts = raw.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                return "Gunakan: <code>/close BTC/USDT</code> atau <code>/close all</code>"
+            target = parts[1].strip()
+            if target.lower() == "all":
+                positions = await asyncio.to_thread(self.engine.db.get_positions)
+                if not positions:
+                    return "<b>Octaviq // CLOSE ALL</b>\nTidak ada posisi terbuka."
+                closed_lines = ["<b>Octaviq // CLOSED ALL POSITIONS</b>"]
+                for p in positions:
+                    try:
+                        tr = await self.engine.manual_close_position(p["symbol"])
+                        closed_lines.append(
+                            f"• <code>{p['symbol']}</code> PnL: <code>${float(tr.get('realized_pnl', 0)):+,.2f} ({float(tr.get('realized_pnl_pct', 0)):+.2f}%)</code>"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        closed_lines.append(f"• <code>{p['symbol']}</code> gagal: {exc}")
+                return "\n".join(closed_lines)
+
+            from bot.data.instruments import normalize_instrument_symbol
+
+            sym = normalize_instrument_symbol(target)
+            try:
+                tr = await self.engine.manual_close_position(sym)
+                return (
+                    f"<b>Octaviq // CLOSED {sym}</b>\n"
+                    f"Exit: <code>{tr.get('exit_price')}</code>\n"
+                    f"Realized PnL: <b>${float(tr.get('realized_pnl', 0)):+,.2f} ({float(tr.get('realized_pnl_pct', 0)):+.2f}%)</b>"
+                )
+            except KeyError:
+                return f"Tidak ada posisi aktif untuk <code>{sym}</code>."
+            except Exception as exc:  # noqa: BLE001
+                return f"Gagal menutup <code>{sym}</code>: {exc}"
+
+        if cmd == "/preset":
+            from bot.data.instruments import INSTRUMENT_PRESETS
+
+            parts = raw.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                lines = ["<b>Octaviq // MULTI-ASSET PRESETS</b>"]
+                for pr in INSTRUMENT_PRESETS:
+                    lines.append(f"• <code>/preset {pr['id']}</code> — <b>{pr['label']}</b> ({', '.join(pr['symbols'])})")
+                return "\n".join(lines)
+            req_id = parts[1].strip().lower()
+            match = next((pr for pr in INSTRUMENT_PRESETS if pr["id"] == req_id), None)
+            if match is None:
+                valid = ", ".join(pr["id"] for pr in INSTRUMENT_PRESETS)
+                return f"Preset <code>{req_id}</code> tidak dikenal. Pilihan: <code>{valid}</code>"
+            syms = list(match["symbols"])
+            self.engine.config.watchlist = ",".join(syms)
+            self.engine.db.set_runtime_settings({"watchlist": syms})
+            self.engine.ws_stream.reconfigure(exchange_id=self.engine.config.exchange_id, symbols=syms)
+            return (
+                f"<b>Octaviq // PRESET APPLIED: {match['label']}</b>\n"
+                f"Watchlist: <code>{', '.join(syms)}</code>"
+            )
+
+        if cmd == "/macro":
+            from bot.quant.macro_calendar import evaluate_macro_event_guard
+
+            mg = evaluate_macro_event_guard(
+                enabled=self.engine.config.enable_macro_calendar_guard,
+                blackout_minutes=self.engine.config.macro_blackout_minutes,
+            )
+            st_lbl = "OPEN (AMAN)" if mg.allowed else "BLACKOUT AKTIF"
+            lines = [
+                f"<b>Octaviq // MACRO CALENDAR</b>",
+                f"Status: <code>{st_lbl}</code> (±{mg.blackout_minutes}m) · {mg.reason}",
+            ]
+            for ev in mg.upcoming_events[:4]:
+                hrs = float(ev.get("minutes_until", 0.0)) / 60.0
+                lines.append(f"• <b>{ev['name']}</b> ({ev['region']}) — <code>{hrs:+.1f}j</code>")
+            return "\n".join(lines)
+
+        if cmd == "/retrain":
+            parts = raw.split(maxsplit=1)
+            if len(parts) >= 2 and parts[1].strip():
+                from bot.data.instruments import normalize_instrument_symbol
+
+                targets = [normalize_instrument_symbol(parts[1].strip())]
+            else:
+                targets = list(self.engine.config.watchlist_symbols)
+            lines = ["<b>Octaviq // MODEL RETRAINED</b>"]
+            for sym in targets[:6]:
+                try:
+                    res = await asyncio.to_thread(self.engine.retrain_symbol_sync, sym, None, None, "TELEGRAM_MANUAL")
+                    auc = float((res.get("metrics") or {}).get("oos_roc_auc", 0.0))
+                    lines.append(f"• <code>{sym}</code> — OOS ROC-AUC: <code>{auc:.3f}</code>")
+                except Exception as exc:  # noqa: BLE001
+                    lines.append(f"• <code>{sym}</code> gagal: {exc}")
+            return "\n".join(lines)
 
         return f"Perintah tidak dikenal: <code>{cmd}</code>. Kirim <code>/help</code> untuk daftar perintah."
 

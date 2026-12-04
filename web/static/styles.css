@@ -438,6 +438,80 @@ html, body {
   color: var(--ink-primary);
 }
 
+.live-ops-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  background: var(--bg-pane);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.ops-pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ops-pill-right {
+  margin-left: auto;
+}
+
+.ops-mini-lbl {
+  font-size: 10px;
+  color: var(--ink-muted);
+  letter-spacing: 0.05em;
+}
+
+.ops-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.manual-ticket-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.ticket-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ticket-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+
+.select-xs {
+  height: 29px;
+  padding: 2px 8px;
+  font-size: 11px;
+  width: auto;
+}
+
+.ticket-preview {
+  flex: 1 1 280px;
+  text-align: right;
+  line-height: 1.35;
+}
+
 .watchlist-empty {
   padding: 10px 14px;
   font-size: 11px;

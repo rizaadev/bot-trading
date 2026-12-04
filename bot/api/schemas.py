@@ -87,6 +87,14 @@ class AnalyzeRequest(BaseModel):
     symbol: str = Field(default="BTC/USDT")
 
 
+class ManualEntryRequest(BaseModel):
+    symbol: str = Field(default="BTC/USDT")
+    side: Literal["LONG", "SHORT"] = Field(default="LONG")
+    size_multiplier: float = Field(default=1.0, gt=0.05, le=1.0)
+    dry_run: bool = Field(default=False)
+    note: str = Field(default="", max_length=200)
+
+
 class KillSwitchRequest(BaseModel):
     enabled: bool
 
@@ -186,6 +194,8 @@ class SettingsUpdateRequest(BaseModel):
     whipsaw_sl_limit: int | None = Field(default=None, ge=1, le=10)
     whipsaw_cooldown_minutes: int | None = Field(default=None, ge=5, le=1440)
     enable_strategy_crew: bool | None = None
+    enable_macro_calendar_guard: bool | None = None
+    macro_blackout_minutes: int | None = Field(default=None, ge=5, le=180)
 
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None

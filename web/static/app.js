@@ -57,6 +57,8 @@ const state = {
   sentinelTimer: null,
   isScanningCycle: false,
   lastOptimizerBest: null,
+  aiProvidersSnap: null,
+  aiProvidersFetchedAt: 0,
   ws: null,
   wsReconnectTimer: null,
   wsPingTimer: null,
@@ -1558,6 +1560,101 @@ function renderSummary(s) {
   if (s.quant_telemetry) {
     renderQuantTelemetry(s.quant_telemetry);
   }
+  renderLiveOpsBar(s);
+}
+
+function renderLiveAiCooldownStrip() {
+  const wrap = $("liveAiCooldownStrip");
+  if (!wrap) return;
+  const provs = (state.aiProvidersSnap?.providers || []).filter((p) => p.configured);
+  if (!provs.length) {
+    wrap.innerHTML = `<span class="stamp stamp-muted">HEURISTIC ONLY</span>`;
+    return;
+  }
+  const elapsedSec = state.aiProvidersFetchedAt ? Math.max(0, Math.floor((Date.now() - state.aiProvidersFetchedAt) / 1000)) : 0;
+  wrap.innerHTML = provs
+    .map((p) => {
+      const rem = Math.max(0, Math.round(Number(p.cooldown_remaining_sec || 0) - elapsedSec));
+      const nm = String(p.provider || "").toUpperCase();
+      if (rem > 0) {
+        const mins = Math.floor(rem / 60);
+        const secs = rem % 60;
+        const tStr = mins > 0 ? `${mins}m${String(secs).padStart(2, "0")}s` : `${secs}s`;
+        return `<span class="stamp stamp-warn" title="${escapeHtml(p.last_error || "Rate-limit cooldown")}">${escapeHtml(nm)}: CD ${tStr}</span>`;
+      }
+      return `<span class="stamp stamp-pos" title="Model: ${escapeHtml(p.model || "")} · OK ${p.success_count || 0}">${escapeHtml(nm)}: READY</span>`;
+    })
+    .join("");
+}
+
+function renderLiveOpsBar(s) {
+  if (!s) return;
+  const exCard = $("exchangeBalanceCard");
+  const exAcc = s.exchange_account;
+  if (exCard) {
+    if (exAcc && exAcc.active) {
+      exCard.classList.remove("hidden");
+      const modeLbl = exAcc.mode === "EXCHANGE_LIVE" ? "LIVE" : "TESTNET";
+      if ($("exBalModeBadge")) {
+        $("exBalModeBadge").className = exAcc.connected
+          ? exAcc.mode === "EXCHANGE_LIVE"
+            ? "stamp stamp-neg"
+            : "stamp stamp-pos"
+          : "stamp stamp-warn";
+        $("exBalModeBadge").textContent = `${modeLbl} ${(exAcc.exchange || "").toUpperCase()}`;
+      }
+      if ($("exBalText")) {
+        if (exAcc.connected) {
+          const extras = Object.entries(exAcc.balances || {})
+            .filter(([k, v]) => k !== "USDT" && Number(v?.total || 0) > 0)
+            .slice(0, 3)
+            .map(([k, v]) => `${k} ${Number(v.total).toFixed(4)}`)
+            .join(" · ");
+          $("exBalText").textContent = `USDT Free ${fmtUsd(exAcc.usdt_free)} / Total ${fmtUsd(exAcc.usdt_total)}${extras ? ` · ${extras}` : ""}`;
+        } else {
+          $("exBalText").textContent = `Saldo Bursa belum terhubung (${exAcc.error || "cek API key"})`;
+        }
+      }
+    } else {
+      exCard.classList.add("hidden");
+    }
+  }
+
+  if (s.ai_providers) {
+    state.aiProvidersSnap = s.ai_providers;
+    state.aiProvidersFetchedAt = Date.now();
+  }
+  renderLiveAiCooldownStrip();
+
+  const mc = s.quant_telemetry?.macro_calendar;
+  const macroPill = $("liveMacroPill");
+  const macroNext = $("liveMacroNext");
+  if (mc && macroPill) {
+    if (!mc.enabled) {
+      macroPill.className = "stamp stamp-muted";
+      macroPill.textContent = "MACRO: OFF";
+    } else if (!mc.allowed) {
+      macroPill.className = "stamp stamp-neg";
+      macroPill.textContent = `BLACKOUT: ${mc.active_event?.name || "MACRO"}`;
+    } else if (mc.sl_tighten_factor < 1.0) {
+      macroPill.className = "stamp stamp-warn";
+      macroPill.textContent = `MACRO SOON · SL×${mc.sl_tighten_factor}`;
+    } else {
+      macroPill.className = "stamp stamp-pos";
+      macroPill.textContent = "MACRO: AMAN";
+    }
+    macroPill.title = mc.reason || "";
+    if (macroNext) {
+      const nextEv = (mc.upcoming_events || [])[0];
+      if (nextEv) {
+        const hrs = Number(nextEv.minutes_until || 0) / 60.0;
+        const when = Math.abs(hrs) >= 24 ? `${(hrs / 24).toFixed(1)}h` : `${hrs.toFixed(1)}j`;
+        macroNext.textContent = `Next: ${nextEv.name} (${when})`;
+      } else {
+        macroNext.textContent = "--";
+      }
+    }
+  }
 }
 
 function syncSymbolDropdowns(watchlist) {
@@ -2095,6 +2192,8 @@ function populateSettingsForm(cfg) {
   if ($("setVettingMaxFunding")) $("setVettingMaxFunding").value = ((cfg.vetting_max_abs_funding ?? 0.0015) * 100).toFixed(2);
   if ($("setWhipsawLimit")) $("setWhipsawLimit").value = cfg.whipsaw_sl_limit ?? 2;
   if ($("setWhipsawCooldown")) $("setWhipsawCooldown").value = cfg.whipsaw_cooldown_minutes ?? 90;
+  if ($("setMacroGuard")) $("setMacroGuard").checked = Boolean(cfg.enable_macro_calendar_guard ?? true);
+  if ($("setMacroBlackoutMin")) $("setMacroBlackoutMin").value = cfg.macro_blackout_minutes ?? 30;
   syncSettingsToggleDependencies();
   markSettingsDirty(false);
 }
@@ -2500,6 +2599,7 @@ function syncSentinelBadge(overrideMode = null) {
 }
 
 function updateSentinelClock() {
+  renderLiveAiCooldownStrip();
   if (state.sentinel && $("sentinelTickRate")) {
     $("sentinelTickRate").textContent = String(state.sentinel.getTicksPerMinute());
     if ($("sentinelTargetSym") && state.sentinel.inspectedLabel) {
@@ -2679,7 +2779,12 @@ function connectWebSocket() {
         if (window.AegisAudio) window.AegisAudio.play("scan");
       } else if (msg.type === "init" || msg.type === "status" || msg.type === "kill_switch" || msg.type === "account_reset") {
         renderSummary(msg.data);
-      } else if (msg.type === "cycle_complete" || msg.type === "position_closed" || msg.type === "ai_analysis") {
+      } else if (
+        msg.type === "cycle_complete" ||
+        msg.type === "position_closed" ||
+        msg.type === "position_opened" ||
+        msg.type === "ai_analysis"
+      ) {
         state.isScanningCycle = false;
         if (msg.type === "cycle_complete") {
           const evs = msg.data?.events || [];
@@ -3473,6 +3578,76 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll("#pfPresetStrip .preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.pfPreset || "";
+      if (preset && $("pfSymbols")) {
+        $("pfSymbols").value = preset;
+        toast(`Preset portofolio "${btn.textContent.trim()}" diisi. Klik Jalankan Portfolio Backtest.`, "info");
+      }
+    });
+  });
+
+  $("btnSyncExchangeCapital")?.addEventListener("click", async () => {
+    const btn = $("btnSyncExchangeCapital");
+    try {
+      await withButtonLoading(btn, `<span>Syncing...</span>`, async () => {
+        const res = await apiFetch("/api/broker/sync-capital", { method: "POST" });
+        if (res.summary) renderSummary(res.summary);
+        toast(`Saldo lokal disinkronkan dengan Bursa (USDT Total ${fmtUsd(res.usdt_total)}).`, "ok");
+      });
+    } catch (err) {
+      toast(`Sync saldo bursa gagal: ${err.message}`, "err");
+    }
+  });
+
+  async function runManualTicket(dryRun) {
+    const sym = $("chartSymbol")?.value || state.selectedSymbol || "BTC/USDT";
+    const side = $("manualSideSelect")?.value || "LONG";
+    const sizeMult = Number($("manualSizeSelect")?.value || 1.0);
+    const out = $("manualTicketPreview");
+    const btn = dryRun ? $("btnManualPreview") : $("btnManualOpen");
+
+    if (!dryRun) {
+      const ok = await openConfirmModal(
+        `Open Posisi Manual ${side} ${sym}?`,
+        `Order ${side} pada ${sym} (${Math.round(sizeMult * 100)}% skala porsi risiko) akan dieksekusi dengan SL, TP1, & TP2 otomatis dari RiskManager.`
+      );
+      if (!ok) return;
+    }
+
+    try {
+      await withButtonLoading(btn, dryRun ? `<span>Simulasi...</span>` : `<span>Opening...</span>`, async () => {
+        const res = await apiFetch("/api/positions/open", {
+          method: "POST",
+          body: JSON.stringify({
+            symbol: sym,
+            side,
+            size_multiplier: sizeMult,
+            dry_run: Boolean(dryRun),
+            note: "Dashboard Manual Ticket",
+          }),
+        });
+        const cur = res.quote_currency || "USD";
+        const summaryHtml = `${escapeHtml(res.symbol)} <strong>${escapeHtml(res.side)}</strong> (${escapeHtml(res.broker_mode)}) · Qty <strong>${Number(res.qty).toFixed(4)}</strong> @ ${fmtPrice(res.entry_price, cur)} · SL <span class="text-neg">${fmtPrice(res.stop_loss, cur)}</span> · TP1 ${fmtPrice(res.tp1_price, cur)} · TP2 <span class="text-pos">${fmtPrice(res.take_profit, cur)}</span> · Margin ${fmtUsd(res.margin_required_usd)} · Max Risk ${fmtUsd(res.risk_amount_usd)}`;
+        if (out) {
+          out.innerHTML = (dryRun ? `<span class="stamp stamp-tech">PREVIEW</span> ` : `<span class="stamp stamp-pos">OPENED</span> `) + summaryHtml;
+        }
+        if (!dryRun) {
+          if (res.summary) renderSummary(res.summary);
+          await refreshLiveViews(false);
+          toast(`Posisi manual ${res.side} ${res.symbol} berhasil dibuka.`, "ok");
+        }
+      });
+    } catch (err) {
+      if (out) out.innerHTML = `<span class="text-neg">${escapeHtml(err.message)}</span>`;
+      toast(`Manual ticket gagal: ${err.message}`, "err");
+    }
+  }
+
+  $("btnManualPreview")?.addEventListener("click", () => runManualTicket(true));
+  $("btnManualOpen")?.addEventListener("click", () => runManualTicket(false));
+
   $("passwordForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const btn = $("btnChangePassword");
@@ -3634,6 +3809,8 @@ function bindEvents() {
       vetting_max_abs_funding: Number($("setVettingMaxFunding")?.value || 0.15) / 100.0,
       whipsaw_sl_limit: Number($("setWhipsawLimit")?.value || 2),
       whipsaw_cooldown_minutes: Number($("setWhipsawCooldown")?.value || 90),
+      enable_macro_calendar_guard: Boolean($("setMacroGuard")?.checked ?? true),
+      macro_blackout_minutes: Number($("setMacroBlackoutMin")?.value || 30),
     };
     const rawGem = $("setApiKey").value.trim();
     if (rawGem) payload.gemini_api_key = rawGem;

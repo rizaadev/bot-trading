@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 from bot.ai.gemini_validator import GeminiTradeValidator
 from bot.broker.execution import ExecutionBroker, OrderExecutionResult
@@ -37,6 +38,7 @@ from bot.quant import (
     compute_equity_milestones,
     compute_watchlist_correlation_matrix,
     evaluate_ev_and_kelly,
+    evaluate_macro_event_guard,
     evaluate_pre_trade_vetting,
     get_crew_sl_tp_factors,
     select_crew_strategy,
@@ -142,6 +144,7 @@ class PaperTradingEngine:
         )
         self.last_scanner_result: dict[str, Any] | None = None
         self._last_auto_scan_ts: float = 0.0
+        self._exchange_balance_cache: tuple[float, dict[str, Any]] | None = None
         self.telegram_bot = TelegramCommandBot(
             bot_token=config.effective_telegram_token(),
             allowed_chat_id=config.effective_telegram_chat_id(),
@@ -1372,6 +1375,17 @@ class PaperTradingEngine:
                     events.append({"symbol": sym, "action": "CREW_PAUSED", "reason": crew_sel.reason})
                     continue
 
+                macro_guard = evaluate_macro_event_guard(
+                    symbol=sym,
+                    enabled=self.config.enable_macro_calendar_guard,
+                    blackout_minutes=self.config.macro_blackout_minutes,
+                )
+                if not macro_guard.allowed:
+                    self.funnel_tracker.record_rejection("MACRO_EVENT_BLOCKED")
+                    self.pipeline_tracker.update("RISK_EXEC", "BLOCKED", sym, macro_guard.reason)
+                    events.append({"symbol": sym, "action": "MACRO_BLACKOUT", "reason": macro_guard.reason})
+                    continue
+
                 if not vet_preview.passed:
                     self.funnel_tracker.record_rejection("VETTING_BLOCKED")
                     self.pipeline_tracker.update("VETTING", "BLOCKED", sym, vet_preview.summary)
@@ -1484,7 +1498,7 @@ class PaperTradingEngine:
                     ai_size_multiplier=combined_mult,
                     win_prob=side_win_prob,
                     funding_rate=float((deriv_snap or {}).get("funding_rate") or 0.0),
-                    sl_mult_factor=crew_sel.sl_mult_factor,
+                    sl_mult_factor=crew_sel.sl_mult_factor * macro_guard.sl_tighten_factor,
                     tp_mult_factor=crew_sel.tp_mult_factor,
                     tp1_mult_factor=crew_sel.tp1_mult_factor,
                     fx_rate=fx_rate,
@@ -1862,6 +1876,271 @@ class PaperTradingEngine:
             "source": env.source,
         }
 
+    def manual_open_position_sync(
+        self,
+        symbol: str,
+        side: str = "LONG",
+        size_multiplier: float = 1.0,
+        dry_run: bool = False,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Preview or execute a manual LONG/SHORT entry guarded strictly by RiskManager."""
+        sym_spec = resolve_instrument(symbol)
+        sym = sym_spec.symbol
+        req_side = "SHORT" if str(side).upper() == "SHORT" else "LONG"
+
+        if req_side == "SHORT" and not (self.config.market_type == "futures" and self.config.enable_short_selling):
+            raise ValueError("Entry SHORT hanya tersedia saat Market Type = Futures dan Short Selling aktif.")
+
+        if self.db.get_position(sym) is not None and not dry_run:
+            raise ValueError(f"Sudah ada posisi aktif pada {sym}. Tutup dulu sebelum membuka posisi baru.")
+
+        tf = self.config.timeframe
+        df = self._last_ohlcv_cache.get(sym)
+        if df is None or len(df) < 30:
+            df = self.market_data.fetch_ohlcv(sym, timeframe=tf, limit=240, use_cache=True)
+            self._last_ohlcv_cache[sym] = df
+
+        live_price = self.market_data.fetch_ticker_price(sym)
+        self.last_prices[sym] = live_price
+        self.last_price_timestamps[sym] = time.time()
+
+        # Estimate ATR(14) from OHLCV safely
+        high = df["high"].astype(float)
+        low = df["low"].astype(float)
+        close = df["close"].astype(float)
+        tr = pd.concat(
+            [(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr_val = float(tr.rolling(14, min_periods=5).mean().iloc[-1])
+        if not np.isfinite(atr_val) or atr_val <= 0:
+            atr_val = live_price * 0.015
+
+        state = self.db.get_account_state()
+        current_positions = self.db.get_positions()
+        equity = self._compute_equity(state["cash"], current_positions)
+        fx_rate = self._fx_rate(sym)
+        mult = max(0.05, min(1.0, float(size_multiplier or 1.0)))
+
+        planner = self.risk_manager.plan_short_entry if req_side == "SHORT" else self.risk_manager.plan_long_entry
+        plan = planner(
+            symbol=sym,
+            market_price=live_price,
+            atr=atr_val,
+            cash=state["cash"],
+            equity=equity,
+            peak_equity=max(state["peak_equity"], equity),
+            day_start_equity=state["day_start_equity"],
+            open_positions_count=len(current_positions),
+            kill_switch=state["kill_switch"],
+            ai_size_multiplier=mult,
+            win_prob=None,  # Manual override skips ML EV gate while keeping hard risk limits
+            fx_rate=fx_rate,
+        )
+        if not plan.approved:
+            raise ValueError(plan.reason)
+
+        effective_broker_mode = "PAPER_LOCAL" if sym_spec.provider != "ccxt" else self.broker.mode
+        preview = {
+            "dry_run": bool(dry_run),
+            "symbol": sym,
+            "asset_class": sym_spec.asset_class,
+            "badge": sym_spec.badge,
+            "quote_currency": sym_spec.quote_currency,
+            "fx_rate": fx_rate,
+            "side": req_side,
+            "leverage": plan.leverage,
+            "qty": round(plan.qty, 6),
+            "entry_price": round(plan.entry_price, 6),
+            "stop_loss": round(plan.stop_loss, 6),
+            "tp1_price": round(plan.tp1_price, 6),
+            "take_profit": round(plan.take_profit, 6),
+            "liquidation_price": round(plan.liquidation_price, 6),
+            "notional_usd": round(plan.notional, 2),
+            "margin_required_usd": round(plan.margin_required, 2),
+            "fee_usd": round(plan.fee, 4),
+            "risk_amount_usd": round(plan.risk_amount, 2),
+            "broker_mode": effective_broker_mode,
+        }
+        if dry_run:
+            return preview
+
+        current_exposure = sum(
+            p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"]) * self._position_fx_rate(p)
+            for p in current_positions
+        )
+        if sym_spec.provider != "ccxt":
+            fill = OrderExecutionResult(
+                broker_mode="PAPER_LOCAL",
+                exchange="yahoo_paper",
+                symbol=sym,
+                side="SELL" if req_side == "SHORT" else "BUY",
+                qty=plan.qty,
+                fill_price=plan.entry_price,
+                notional=plan.qty * plan.entry_price * fx_rate,
+                fee=plan.fee,
+                slippage_cost=plan.slippage_cost,
+            )
+        else:
+            fill = self.broker.execute_entry(
+                pos_side=req_side,
+                symbol=sym,
+                qty=plan.qty,
+                market_price=live_price,
+                expected_entry=plan.entry_price,
+                expected_fee=plan.fee,
+                expected_slippage=plan.slippage_cost,
+                stop_loss=plan.stop_loss,
+                take_profit=plan.take_profit,
+                current_total_exposure_usd=current_exposure,
+            )
+
+        lev = max(1, int(plan.leverage or 1))
+        actual_margin = fill.notional / lev
+        new_cash = state["cash"] - (actual_margin + fill.fee)
+        self.db.update_account_state(cash=new_cash)
+        note_clean = note.strip() or f"Manual {req_side} Ticket"
+        self.db.upsert_position(
+            symbol=sym,
+            qty=fill.qty,
+            entry_price=fill.fill_price,
+            stop_loss=plan.stop_loss,
+            take_profit=plan.take_profit,
+            highest_price=fill.fill_price,
+            atr_at_entry=atr_val,
+            notes=f"[MANUAL {req_side} {lev}x] {note_clean}",
+            broker_mode=fill.broker_mode,
+            exchange_order_id=fill.exchange_order_id,
+            tp1_price=plan.tp1_price,
+            tp1_hit=False,
+            initial_qty=fill.qty,
+            sl_order_id=fill.sl_order_id,
+            tp_order_id=fill.tp_order_id,
+            client_order_id=fill.client_order_id,
+            side=req_side,
+            leverage=lev,
+            margin_used=actual_margin,
+            liquidation_price=plan.liquidation_price,
+            strategy_id="MANUAL_TICKET",
+        )
+        self.notifier.notify_entry(
+            symbol=f"{sym} (MANUAL {req_side} {lev}x)",
+            entry_price=fill.fill_price,
+            qty=fill.qty,
+            stop_loss=plan.stop_loss,
+            take_profit=plan.take_profit,
+            ml_prob=0.5,
+            regime="MANUAL",
+            ai_decision="MANUAL_OVERRIDE",
+            broker_mode=fill.broker_mode,
+            reasoning=note_clean,
+        )
+        self._exchange_balance_cache = None
+        return {
+            **preview,
+            "dry_run": False,
+            "entry_price": round(fill.fill_price, 6),
+            "qty": round(fill.qty, 6),
+            "notional_usd": round(fill.notional, 2),
+            "margin_required_usd": round(actual_margin, 2),
+            "fee_usd": round(fill.fee, 4),
+            "broker_mode": fill.broker_mode,
+            "exchange_order_id": fill.exchange_order_id,
+            "summary": self.get_portfolio_summary(refresh_prices=False),
+        }
+
+    async def manual_open_position(
+        self,
+        symbol: str,
+        side: str = "LONG",
+        size_multiplier: float = 1.0,
+        dry_run: bool = False,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Thread/async-safe manual position open/preview serialized against trading cycles."""
+        async with self._cycle_lock:
+            res = await asyncio.to_thread(
+                self.manual_open_position_sync, symbol, side, size_multiplier, dry_run, note
+            )
+            if not dry_run:
+                await self._broadcast("position_opened", res)
+            return res
+
+    def get_exchange_balance_snapshot(self, force: bool = False) -> dict[str, Any]:
+        """Return cached Testnet/Live exchange USDT & coin balances without slowing PAPER_LOCAL."""
+        if self.broker.mode == "PAPER_LOCAL":
+            return {"active": False, "mode": "PAPER_LOCAL", "connected": False}
+
+        now = time.time()
+        if not force and self._exchange_balance_cache is not None:
+            ts, cached = self._exchange_balance_cache
+            if (now - ts) < 30.0:
+                return cached
+
+        if self.market_data.offline_mode:
+            snap = {
+                "active": True,
+                "mode": self.broker.mode,
+                "exchange": self.broker.active_exchange_name,
+                "market_type": self.broker.market_type,
+                "connected": False,
+                "usdt_free": 0.0,
+                "usdt_total": 0.0,
+                "balances": {},
+                "error": "Offline mode",
+            }
+            self._exchange_balance_cache = (now, snap)
+            return snap
+
+        res = self.broker.test_testnet_connection()
+        balances = res.get("balances") or {}
+        usdt = balances.get("USDT") or {}
+        snap = {
+            "active": True,
+            "mode": self.broker.mode,
+            "exchange": res.get("exchange", self.broker.active_exchange_name),
+            "market_type": res.get("market_type", self.broker.market_type),
+            "connected": bool(res.get("connected")),
+            "usdt_free": round(float(usdt.get("free", 0.0) or 0.0), 2),
+            "usdt_total": round(float(usdt.get("total", 0.0) or 0.0), 2),
+            "balances": balances,
+            "fetched_at": utc_now_iso(),
+            "error": res.get("error", ""),
+        }
+        self._exchange_balance_cache = (now, snap)
+        return snap
+
+    def sync_capital_from_exchange_sync(self) -> dict[str, Any]:
+        """Align local ledger cash/capital with actual Testnet/Live USDT balance from exchange."""
+        if self.broker.mode == "PAPER_LOCAL":
+            raise ValueError("Sync Saldo Bursa hanya berlaku saat mode EXCHANGE_TESTNET atau EXCHANGE_LIVE.")
+        snap = self.get_exchange_balance_snapshot(force=True)
+        if not snap.get("connected"):
+            raise ValueError(f"Gagal membaca saldo bursa: {snap.get('error') or 'tidak terhubung'}")
+        usdt_free = float(snap.get("usdt_free", 0.0))
+        usdt_total = float(snap.get("usdt_total", 0.0))
+        if usdt_total <= 0.0:
+            raise ValueError("Saldo USDT di akun bursa masih 0. Pastikan akun Testnet/Live memiliki saldo USDT.")
+        open_pos = self.db.get_positions()
+        if not open_pos:
+            self.db.update_account_state(
+                initial_capital=usdt_total,
+                cash=usdt_free if usdt_free > 0 else usdt_total,
+                peak_equity=usdt_total,
+                day_start_equity=usdt_total,
+            )
+        else:
+            self.db.update_account_state(cash=usdt_free if usdt_free > 0 else usdt_total)
+        return {
+            "synced": True,
+            "usdt_free": round(usdt_free, 2),
+            "usdt_total": round(usdt_total, 2),
+            "open_positions_preserved": len(open_pos),
+            "exchange_account": snap,
+            "summary": self.get_portfolio_summary(refresh_prices=False),
+        }
+
     def manual_close_position_sync(self, symbol: str) -> dict[str, Any]:
         sym = symbol.upper().strip()
         pos = self.db.get_position(sym)
@@ -2208,6 +2487,10 @@ class PaperTradingEngine:
                 peak_equity=peak_equity,
                 max_total_drawdown_pct=self.config.max_total_drawdown_pct,
             ),
+            "macro_calendar": evaluate_macro_event_guard(
+                enabled=self.config.enable_macro_calendar_guard,
+                blackout_minutes=self.config.macro_blackout_minutes,
+            ).to_dict(),
         }
 
     def get_portfolio_summary(self, refresh_prices: bool = False) -> dict[str, Any]:
@@ -2318,6 +2601,8 @@ class PaperTradingEngine:
             "gemini_live": self.gemini_validator.is_live_enabled,
             "gemini_model": self.gemini_validator.active_display_model,
             "ai_routing_strategy": self.gemini_validator.routing_strategy,
+            "ai_providers": self.gemini_validator.get_providers_status(),
+            "exchange_account": self.get_exchange_balance_snapshot(force=False),
             "ensemble_xgb_enabled": self.config.enable_ensemble_xgb,
             "regime_switching_enabled": self.config.enable_regime_switching,
             "derivatives_enabled": self.config.enable_derivatives_features,
@@ -2365,6 +2650,10 @@ class PaperTradingEngine:
                     peak_equity=peak_equity,
                     max_total_drawdown_pct=self.config.max_total_drawdown_pct,
                 ),
+                "macro_calendar": evaluate_macro_event_guard(
+                    enabled=self.config.enable_macro_calendar_guard,
+                    blackout_minutes=self.config.macro_blackout_minutes,
+                ).to_dict(),
             },
             "last_cycle_at": self.last_cycle_at,
             "last_error": self.last_error,

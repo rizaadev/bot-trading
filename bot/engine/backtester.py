@@ -119,9 +119,12 @@ def simulate_oos_backtest(
     enable_kelly_sizing: bool = False,
     enable_strategy_crew: bool = False,
     enable_bayesian_fusion: bool = False,
+    fx_rate: float = 1.0,
 ) -> BacktestReport:
     """Run an anti-lookahead bar-by-bar backtest over strictly out-of-sample probabilities."""
     from dataclasses import replace as _dc_replace
+
+    fx = max(1e-9, float(fx_rate or 1.0))
 
     base_rp = risk_params or RiskParams()
     eff_rp = _dc_replace(
@@ -168,9 +171,9 @@ def simulate_oos_backtest(
     def _record_full_close(pos: dict[str, Any], raw_px: float, reason: str, ts_ms: int) -> None:
         nonlocal cash, total_fees
         pos_side = pos.get("side", "LONG")
-        exit_price, exit_fee, _ = risk.apply_exit_costs(raw_px, pos["qty"], side=pos_side)
+        exit_price, exit_fee, _ = risk.apply_exit_costs(raw_px, pos["qty"], side=pos_side, fx_rate=fx)
         total_fees += exit_fee
-        margin_used = float(pos.get("margin_used") or (pos["qty"] * pos["entry_price"] / max(1, pos.get("leverage", 1))))
+        margin_used = float(pos.get("margin_used") or (pos["qty"] * pos["entry_price"] * fx / max(1, pos.get("leverage", 1))))
         net_pnl, pnl_pct = risk.compute_pnl(
             side=pos_side,
             entry_price=pos["entry_price"],
@@ -179,6 +182,7 @@ def simulate_oos_backtest(
             entry_fee=pos["entry_fee"],
             exit_fee=exit_fee,
             margin_used=margin_used,
+            fx_rate=fx,
         )
         # Isolated-margin protection: loss cannot exceed posted margin_used (floor returned cash at 0)
         is_isolated_futures = risk.params.market_type == "futures" and max(1, int(pos.get("leverage", 1))) >= 1
@@ -227,9 +231,9 @@ def simulate_oos_backtest(
             if position:
                 m_used = float(position["margin_used"])
                 u_open = (
-                    (position["entry_price"] - bar_open) * position["qty"]
+                    (position["entry_price"] - bar_open) * position["qty"] * fx
                     if position["side"] == "SHORT"
-                    else (bar_open - position["entry_price"]) * position["qty"]
+                    else (bar_open - position["entry_price"]) * position["qty"] * fx
                 )
                 day_start_equity = cash + m_used + u_open
             else:
@@ -253,6 +257,7 @@ def simulate_oos_backtest(
                 sl_mult_factor=pending_sl_factor,
                 tp_mult_factor=pending_tp_factor,
                 tp1_mult_factor=pending_tp1_factor,
+                fx_rate=fx,
             )
             if not plan.approved and "EV Gate" in plan.reason:
                 ev_blocked_count += 1
@@ -296,6 +301,7 @@ def simulate_oos_backtest(
                 sl_mult_factor=pending_sl_factor,
                 tp_mult_factor=pending_tp_factor,
                 tp1_mult_factor=pending_tp1_factor,
+                fx_rate=fx,
             )
             if not plan.approved and "EV Gate" in plan.reason:
                 ev_blocked_count += 1
@@ -377,7 +383,7 @@ def simulate_oos_backtest(
                         frac = pt.close_qty / max(position["qty"], 1e-12)
                         part_entry_fee = position["entry_fee"] * frac
                         part_margin = position["margin_used"] * frac
-                        exit_price, exit_fee, _ = risk.apply_exit_costs(pt.raw_exit_price, pt.close_qty, side=pos_side)
+                        exit_price, exit_fee, _ = risk.apply_exit_costs(pt.raw_exit_price, pt.close_qty, side=pos_side, fx_rate=fx)
                         total_fees += exit_fee
                         net_pnl, pnl_pct = risk.compute_pnl(
                             side=pos_side,
@@ -387,6 +393,7 @@ def simulate_oos_backtest(
                             entry_fee=part_entry_fee,
                             exit_fee=exit_fee,
                             margin_used=part_margin,
+                            fx_rate=fx,
                         )
                         cash += part_margin + part_entry_fee + net_pnl
                         trades.append(
@@ -449,7 +456,7 @@ def simulate_oos_backtest(
                 fr_raw = row["funding_rate"]
                 fr = float(fr_raw) if pd.notna(fr_raw) and np.isfinite(float(fr_raw)) else 0.0
                 if fr != 0.0:
-                    notional_mtm = position["qty"] * bar_close
+                    notional_mtm = position["qty"] * bar_close * fx
                     delta_cash = ((-notional_mtm * fr) if position["side"] == "LONG" else (notional_mtm * fr)) * crossed_slots
                     cash = max(0.0, cash + delta_cash)
         prev_ts_ms = ts_ms
@@ -462,9 +469,9 @@ def simulate_oos_backtest(
         # 4. Mark-to-market equity & drawdown
         if position is not None:
             u_pnl = (
-                (position["entry_price"] - bar_close) * position["qty"]
+                (position["entry_price"] - bar_close) * position["qty"] * fx
                 if position["side"] == "SHORT"
-                else (bar_close - position["entry_price"]) * position["qty"]
+                else (bar_close - position["entry_price"]) * position["qty"] * fx
             )
             equity = cash + position["margin_used"] + u_pnl
         else:
@@ -656,6 +663,7 @@ def run_walk_forward_backtest(
     enable_kelly_sizing: bool = False,
     enable_strategy_crew: bool = False,
     enable_bayesian_fusion: bool = False,
+    fx_rate: float = 1.0,
 ) -> BacktestReport:
     """Train walk-forward LightGBM+XGBoost ensemble and backtest on strict OOS predictions."""
     wf = model_manager.train_walk_forward(
@@ -691,4 +699,5 @@ def run_walk_forward_backtest(
         enable_kelly_sizing=enable_kelly_sizing,
         enable_strategy_crew=enable_strategy_crew,
         enable_bayesian_fusion=enable_bayesian_fusion,
+        fx_rate=fx_rate,
     )

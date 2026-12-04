@@ -1,6 +1,7 @@
 """Octaviq v7.3 Quantitative Intelligence Modules (Bayesian Fusion, EV/Kelly, Vetting, Crew, Telemetry)."""
 
 from bot.quant.ev_kelly import EVEvaluation, evaluate_ev_and_kelly
+from bot.quant.macro_calendar import MacroEvent, MacroGuardResult, evaluate_macro_event_guard
 from bot.quant.signal_fusion import BayesianFusionResult, bayesian_fuse_probability
 from bot.quant.strategy_crew import (
     CREW_DEFINITIONS,
@@ -34,4 +35,7 @@ __all__ = [
     "PipelineStatusTracker",
     "compute_watchlist_correlation_matrix",
     "compute_equity_milestones",
+    "MacroEvent",
+    "MacroGuardResult",
+    "evaluate_macro_event_guard",
 ]
