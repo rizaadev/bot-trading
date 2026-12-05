@@ -937,8 +937,10 @@ function renderMiniOrderBook(ob, scan = null) {
     const sprPct = Number(ob.spread_pct || 0) * 100;
     const sprBadge = $("obSpreadBadge");
     if (sprBadge) {
-      sprBadge.textContent = `SPR ${sprPct.toFixed(3)}%`;
-      sprBadge.className = `stamp ${sprPct > 0.35 ? "stamp-neg" : sprPct > 0.15 ? "stamp-warn" : "stamp-pos"}`;
+      const isSyn = Boolean(ob.is_synthetic);
+      sprBadge.textContent = isSyn ? `SIM · ${sprPct.toFixed(3)}%` : `SPR ${sprPct.toFixed(3)}%`;
+      sprBadge.title = isSyn ? `Sumber: ${ob.source || "SYNTHETIC"} (bukan L2 bursa langsung)` : `Sumber: ${ob.source || "LIVE"}`;
+      sprBadge.className = `stamp ${isSyn ? "stamp-warn" : sprPct > 0.35 ? "stamp-neg" : sprPct > 0.15 ? "stamp-warn" : "stamp-pos"}`;
     }
     if ($("mktSpreadTop")) $("mktSpreadTop").textContent = `${sprPct.toFixed(3)}%`;
     if ($("obMidPrice")) $("obMidPrice").textContent = fmtPrice(ob.mid_price, cur);
@@ -993,10 +995,12 @@ function renderMiniOrderBook(ob, scan = null) {
 
   if (scan && scan.vetting) {
     const v = scan.vetting;
+    const mq = scan.model_quality;
+    const mqBlocked = mq && mq.passed === false;
     if (vetEl) {
-      vetEl.textContent = v.passed ? "PASSED" : "BLOCKED";
-      vetEl.className = v.passed ? "text-pos" : "text-neg";
-      vetEl.title = v.summary || "";
+      vetEl.textContent = mqBlocked ? "AUC BLOCKED" : (v.passed ? "PASSED" : "BLOCKED");
+      vetEl.className = !mqBlocked && v.passed ? "text-pos" : "text-neg";
+      vetEl.title = mqBlocked ? (mq.reason || "") : (v.summary || "");
     }
   } else if (vetEl) {
     vetEl.textContent = "--";
@@ -1025,7 +1029,10 @@ function renderRecentTrades(trades, symbol = state.selectedSymbol) {
     return;
   }
   const cur = state.quoteMeta[symbol]?.quoteCurrency || inferQuoteCurrency(symbol);
-  list.innerHTML = arr.map((t) => _buildTradeRowHtml(t, cur)).join("");
+  const simBanner = arr[0]?.is_synthetic
+    ? `<div class="text-muted small" style="padding:2px 6px;border-bottom:1px solid rgba(255,255,255,0.06);">Tape simulasi (non-live)</div>`
+    : "";
+  list.innerHTML = simBanner + arr.map((t) => _buildTradeRowHtml(t, cur)).join("");
 }
 
 function prependMarketTrade(tradeItem) {
@@ -2678,6 +2685,10 @@ function populateSettingsForm(cfg) {
   $("setEnableXgb").checked = Boolean(cfg.enable_ensemble_xgb);
   $("setEnableRegime").checked = Boolean(cfg.enable_regime_switching);
   $("setAutoRetrain").checked = Boolean(cfg.auto_retrain_enabled);
+  if ($("setModelQualityGate")) $("setModelQualityGate").checked = Boolean(cfg.enable_model_quality_gate ?? true);
+  if ($("setHistoryBars")) $("setHistoryBars").value = cfg.history_bars ?? 3000;
+  if ($("setMinModelAuc")) $("setMinModelAuc").value = cfg.min_model_oos_auc ?? 0.51;
+  if ($("setMaxModelBrier")) $("setMaxModelBrier").value = cfg.max_model_brier_score ?? 0.26;
   $("setLgbmWeight").value = cfg.lgbm_weight ?? 0.55;
   $("setRetrainDays").value = cfg.retrain_interval_days ?? 7;
   $("setDriftDrop").value = Math.round((cfg.drift_accuracy_drop_pct ?? 0.08) * 100);
@@ -4569,14 +4580,16 @@ function bindEvents() {
     if ($("setNativeSlTp")) $("setNativeSlTp").checked = true;
     if ($("setUserDataWs")) $("setUserDataWs").checked = true;
 
-    if ($("setWatchlist")) $("setWatchlist").value = "SOL/USDT,XRP/USDT,DOGE/USDT";
+    if ($("setWatchlist")) $("setWatchlist").value = "SUI/USDT,ADA/USDT,BNB/USDT";
     if ($("setTimeframe")) $("setTimeframe").value = "1h";
     if ($("setAutoScanner")) $("setAutoScanner").checked = false;
+    if ($("setModelQualityGate")) $("setModelQualityGate").checked = true;
+    if ($("setHistoryBars")) $("setHistoryBars").value = 4500;
 
     if ($("setRiskPct")) $("setRiskPct").value = "2.00";
-    if ($("setMaxPosPct")) $("setMaxPosPct").value = "35.0";
+    if ($("setMaxPosPct")) $("setMaxPosPct").value = "38.0";
     if ($("setMaxOpen")) $("setMaxOpen").value = 2;
-    if ($("setAtrSl")) $("setAtrSl").value = "2.0";
+    if ($("setAtrSl")) $("setAtrSl").value = "1.8";
     if ($("setAtrTp")) $("setAtrTp").value = "3.0";
     if ($("setEnablePartialTp")) $("setEnablePartialTp").checked = false;
     if ($("setBeOnTp1")) $("setBeOnTp1").checked = false;
@@ -4596,7 +4609,7 @@ function bindEvents() {
     syncSettingsToggleDependencies();
     markSettingsDirty(true);
     toast(
-      "Preset Modal Mikro ($30–$50) diisi: Futures 2x, SOL/XRP/DOGE, 1h, Risiko 2%, Maks 35%/koin, Maks 2 posisi, Partial TP1 OFF, SL Bursa ON, Daily Loss 4%. Klik 'Simpan Semua Pengaturan' untuk menerapkan.",
+      "Preset Modal Mikro ($30–$50) diisi: Futures 2x, SUI/ADA/BNB, 1h, Risiko 2%, Maks 38%/koin, SL 1.8x / TP 3.0x, Quality Gate ON, Partial TP1 OFF. Klik 'Simpan Semua Pengaturan' untuk menerapkan.",
       "info"
     );
   }
@@ -4845,6 +4858,10 @@ function bindEvents() {
       enable_ensemble_xgb: $("setEnableXgb").checked,
       enable_regime_switching: $("setEnableRegime").checked,
       auto_retrain_enabled: $("setAutoRetrain").checked,
+      enable_model_quality_gate: Boolean($("setModelQualityGate")?.checked ?? true),
+      history_bars: Number($("setHistoryBars")?.value || 3000),
+      min_model_oos_auc: Number($("setMinModelAuc")?.value || 0.51),
+      max_model_brier_score: Number($("setMaxModelBrier")?.value || 0.26),
       lgbm_weight: Number($("setLgbmWeight").value),
       retrain_interval_days: Number($("setRetrainDays").value),
       drift_accuracy_drop_pct: Number($("setDriftDrop").value) / 100.0,

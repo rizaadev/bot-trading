@@ -33,14 +33,14 @@ EXCLUDED_BASES = {
 LEVERAGED_SUFFIXES = ("UP", "DOWN", "BULL", "BEAR", "3L", "3S", "5L", "5S")
 
 OFFLINE_SYNTHETIC_TICKERS: dict[str, dict[str, Any]] = {
-    "BTC/USDT": {"last": 96500.0, "open": 93800.0, "high": 97200.0, "low": 93400.0, "percentage": 2.88, "quoteVolume": 1_850_000_000.0},
-    "ETH/USDT": {"last": 3680.0, "open": 3510.0, "high": 3710.0, "low": 3490.0, "percentage": 4.84, "quoteVolume": 980_000_000.0},
-    "SOL/USDT": {"last": 238.5, "open": 221.0, "high": 241.0, "low": 219.5, "percentage": 7.92, "quoteVolume": 690_000_000.0},
-    "BNB/USDT": {"last": 685.0, "open": 672.0, "high": 692.0, "low": 668.0, "percentage": 1.93, "quoteVolume": 310_000_000.0},
-    "XRP/USDT": {"last": 2.42, "open": 2.28, "high": 2.48, "low": 2.24, "percentage": 6.14, "quoteVolume": 820_000_000.0},
-    "AVAX/USDT": {"last": 46.8, "open": 48.9, "high": 49.4, "low": 46.2, "percentage": -4.29, "quoteVolume": 185_000_000.0},
-    "LINK/USDT": {"last": 24.6, "open": 23.4, "high": 25.0, "low": 23.1, "percentage": 5.13, "quoteVolume": 215_000_000.0},
-    "SUI/USDT": {"last": 4.18, "open": 3.88, "high": 4.25, "low": 3.84, "percentage": 7.73, "quoteVolume": 360_000_000.0},
+    "BTC/USDT": {"last": 43000.0, "open": 41800.0, "high": 43400.0, "low": 41500.0, "percentage": 2.87, "quoteVolume": 1_850_000_000.0},
+    "ETH/USDT": {"last": 1350.0, "open": 1290.0, "high": 1365.0, "low": 1280.0, "percentage": 4.65, "quoteVolume": 980_000_000.0},
+    "SOL/USDT": {"last": 58.5, "open": 54.2, "high": 59.4, "low": 53.8, "percentage": 7.93, "quoteVolume": 690_000_000.0},
+    "BNB/USDT": {"last": 425.0, "open": 417.0, "high": 429.0, "low": 414.0, "percentage": 1.92, "quoteVolume": 310_000_000.0},
+    "XRP/USDT": {"last": 0.73, "open": 0.69, "high": 0.75, "low": 0.68, "percentage": 5.80, "quoteVolume": 820_000_000.0},
+    "ADA/USDT": {"last": 0.122, "open": 0.116, "high": 0.125, "low": 0.115, "percentage": 5.17, "quoteVolume": 195_000_000.0},
+    "LINK/USDT": {"last": 14.6, "open": 13.9, "high": 14.9, "low": 13.7, "percentage": 5.04, "quoteVolume": 215_000_000.0},
+    "SUI/USDT": {"last": 0.56, "open": 0.52, "high": 0.57, "low": 0.51, "percentage": 7.69, "quoteVolume": 360_000_000.0},
     "USDC/USDT": {"last": 1.0001, "open": 1.0000, "high": 1.0003, "low": 0.9998, "percentage": 0.01, "quoteVolume": 900_000_000.0},
 }
 

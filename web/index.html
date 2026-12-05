@@ -1797,7 +1797,7 @@
                   </div>
                   <div class="preset-strip" id="watchlistPresetStrip">
                     <span class="preset-label mono">PRESET INSTRUMEN:</span>
-                    <button type="button" class="btn btn-xs preset-btn" data-preset="SOL/USDT,XRP/USDT,DOGE/USDT">Modal Mikro ($30–$50)</button>
+                    <button type="button" class="btn btn-xs preset-btn" data-preset="SUI/USDT,ADA/USDT,BNB/USDT">Modal Mikro ($30–$50)</button>
                     <button type="button" class="btn btn-xs preset-btn" data-preset="BTC/USDT,ETH/USDT,SOL/USDT">Crypto Core</button>
                     <button type="button" class="btn btn-xs preset-btn" data-preset="BTC/USDT,ETH/USDT,SOL/USDT,PAXG/USDT,BNB/USDT">Crypto + Emas (PAXG)</button>
                     <button type="button" class="btn btn-xs preset-btn" data-preset="NVDA,AAPL,MSFT,SPY,QQQ">Saham AS &amp; ETF</button>
@@ -2049,6 +2049,24 @@
                     <input id="setAutoRetrain" type="checkbox" class="switch-input" checked />
                     <span>Latih Ulang Model Otomatis Terjadwal &amp; Saat Akurasi Turun</span>
                   </label>
+                  <label class="switch-row">
+                    <input id="setModelQualityGate" type="checkbox" class="switch-input" checked />
+                    <span>Aktifkan Model Quality Gate (Blokir otomatis koin jika OOS AUC rendah / Brier buruk)</span>
+                  </label>
+                  <div class="three-col">
+                    <label>
+                      <span>HISTORI TRAINING (BARS)</span>
+                      <input id="setHistoryBars" type="number" class="text-input mono" step="100" min="300" max="10000" value="3000" />
+                    </label>
+                    <label>
+                      <span>MIN OOS ROC-AUC GATE</span>
+                      <input id="setMinModelAuc" type="number" class="text-input mono" step="0.01" min="0.45" max="0.75" value="0.51" />
+                    </label>
+                    <label>
+                      <span>MAKS BRIER SCORE GATE</span>
+                      <input id="setMaxModelBrier" type="number" class="text-input mono" step="0.01" min="0.10" max="0.50" value="0.26" />
+                    </label>
+                  </div>
                   <div class="three-col">
                     <label>
                       <span>BOBOT LIGHTGBM (0–1)</span>

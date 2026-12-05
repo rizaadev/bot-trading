@@ -1,12 +1,69 @@
-"""Macro Economic Calendar Guardrails (FOMC, CPI, NFP, BI-Rate blackout windows)."""
+"""Macro Economic Calendar Guardrails (Official FOMC, US CPI, DST-aware NFP, BI-Rate windows)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from bot.data.instruments import resolve_instrument
+
+_NY_TZ = ZoneInfo("America/New_York")
+
+# Official Federal Reserve FOMC decision dates (Statement released 14:00 America/New_York)
+OFFICIAL_FOMC_DATES: tuple[tuple[int, int, int], ...] = (
+    # 2025
+    (2025, 1, 29),
+    (2025, 3, 19),
+    (2025, 5, 7),
+    (2025, 6, 18),
+    (2025, 7, 30),
+    (2025, 9, 17),
+    (2025, 10, 29),
+    (2025, 12, 10),
+    # 2026
+    (2026, 1, 28),
+    (2026, 3, 18),
+    (2026, 4, 29),
+    (2026, 6, 17),
+    (2026, 7, 29),
+    (2026, 9, 16),
+    (2026, 10, 28),
+    (2026, 12, 9),
+    # 2027
+    (2027, 1, 27),
+    (2027, 3, 17),
+    (2027, 4, 28),
+    (2027, 6, 9),
+    (2027, 7, 28),
+    (2027, 9, 15),
+    (2027, 10, 27),
+    (2027, 11, 17),
+)
+
+# Official US BLS Consumer Price Index (CPI) release dates (08:30 America/New_York)
+OFFICIAL_US_CPI_DATES: tuple[tuple[int, int, int], ...] = (
+    # 2026
+    (2026, 1, 13),
+    (2026, 2, 13),
+    (2026, 3, 11),
+    (2026, 4, 10),
+    (2026, 5, 12),
+    (2026, 6, 10),
+    (2026, 7, 14),
+    (2026, 8, 12),
+    (2026, 9, 11),
+    (2026, 10, 14),
+    (2026, 11, 10),
+    (2026, 12, 10),
+)
+
+
+def _ny_to_utc(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
+    """Convert America/New_York wall-clock release time to exact UTC (handles EST/EDT DST)."""
+    local_dt = datetime(year, month, day, hour, minute, tzinfo=_NY_TZ)
+    return local_dt.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -57,6 +114,14 @@ class MacroGuardResult:
         }
 
 
+def _nth_weekday_of_month_ny(year: int, month: int, weekday: int, n: int, hour: int, minute: int) -> datetime:
+    """Return the n-th occurrence of weekday (Mon=0..Sun=6) in NY local time converted to UTC."""
+    first = datetime(year, month, 1, hour, minute, tzinfo=_NY_TZ)
+    offset = (weekday - first.weekday()) % 7
+    day = 1 + offset + (n - 1) * 7
+    return _ny_to_utc(year, month, day, hour, minute)
+
+
 def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int, hour: int, minute: int) -> datetime:
     """Return the n-th occurrence (1-indexed) of weekday (Mon=0..Sun=6) in given month (UTC)."""
     first = datetime(year, month, 1, hour, minute, tzinfo=timezone.utc)
@@ -69,47 +134,29 @@ def generate_recurring_macro_events(
     ref_utc: datetime | None = None,
     months_ahead: int = 2,
 ) -> list[MacroEvent]:
-    """Generate deterministic recurring high-impact macro windows around reference UTC time."""
+    """Build official FOMC/CPI + DST-accurate NFP/BI-Rate macro windows around reference UTC time."""
     now = (ref_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     events: list[MacroEvent] = []
-    # Include previous month edge, current month, and next months_ahead months
+    all_global = ("crypto", "equity", "etf", "forex", "commodity")
+
     base_ym = now.year * 12 + (now.month - 1)
+    target_months: set[tuple[int, int]] = set()
     for offset in range(-1, months_ahead + 1):
         ym = base_ym + offset
         yr, mo = divmod(ym, 12)
         mo += 1
-        all_global = ("crypto", "equity", "etf", "forex", "commodity")
-        # 1. US Non-Farm Payrolls (First Friday 13:30 UTC)
+        target_months.add((yr, mo))
+        # 1. US Non-Farm Payrolls (First Friday 08:30 America/New_York -> 12:30/13:30 UTC)
         events.append(
             MacroEvent(
                 name="US Non-Farm Payrolls (NFP)",
-                timestamp_utc=_nth_weekday_of_month(yr, mo, weekday=4, n=1, hour=13, minute=30),
+                timestamp_utc=_nth_weekday_of_month_ny(yr, mo, weekday=4, n=1, hour=8, minute=30),
                 impact="HIGH",
                 asset_classes=all_global,
                 region="US",
             )
         )
-        # 2. US CPI Inflation Window (Second Wednesday 13:30 UTC)
-        events.append(
-            MacroEvent(
-                name="US CPI Inflation Release",
-                timestamp_utc=_nth_weekday_of_month(yr, mo, weekday=2, n=2, hour=13, minute=30),
-                impact="HIGH",
-                asset_classes=all_global,
-                region="US",
-            )
-        )
-        # 3. FOMC Rate / Minutes Window (Third Wednesday 19:00 UTC)
-        events.append(
-            MacroEvent(
-                name="FOMC Policy / Minutes",
-                timestamp_utc=_nth_weekday_of_month(yr, mo, weekday=2, n=3, hour=19, minute=0),
-                impact="HIGH",
-                asset_classes=all_global,
-                region="US",
-            )
-        )
-        # 4. Bank Indonesia BI-Rate Window (Third Wednesday 07:30 UTC)
+        # 2. Bank Indonesia BI-Rate Decision (Third Wednesday 07:30 UTC / 14:30 WIB)
         events.append(
             MacroEvent(
                 name="Bank Indonesia BI-Rate Decision",
@@ -119,6 +166,58 @@ def generate_recurring_macro_events(
                 region="ID",
             )
         )
+
+    # 3. Official FOMC Rate Decisions (8x/year at 14:00 America/New_York)
+    fomc_months_covered = {(y, m) for y, m, _ in OFFICIAL_FOMC_DATES}
+    for yr, mo, dy in OFFICIAL_FOMC_DATES:
+        if (yr, mo) in target_months:
+            events.append(
+                MacroEvent(
+                    name="FOMC Policy Decision",
+                    timestamp_utc=_ny_to_utc(yr, mo, dy, 14, 0),
+                    impact="HIGH",
+                    asset_classes=all_global,
+                    region="US",
+                )
+            )
+
+    # 4. Official US CPI Releases (08:30 America/New_York)
+    cpi_months_covered = {(y, m) for y, m, _ in OFFICIAL_US_CPI_DATES}
+    for yr, mo, dy in OFFICIAL_US_CPI_DATES:
+        if (yr, mo) in target_months:
+            events.append(
+                MacroEvent(
+                    name="US CPI Inflation Release",
+                    timestamp_utc=_ny_to_utc(yr, mo, dy, 8, 30),
+                    impact="HIGH",
+                    asset_classes=all_global,
+                    region="US",
+                )
+            )
+
+    # For months outside embedded official tables (e.g. far-future backtests), only estimate CPI
+    # using DST-aware 08:30 NY rather than inventing fake monthly FOMC meetings.
+    for yr, mo in sorted(target_months):
+        if (yr, mo) not in cpi_months_covered:
+            events.append(
+                MacroEvent(
+                    name="US CPI Inflation Window (Est.)",
+                    timestamp_utc=_nth_weekday_of_month_ny(yr, mo, weekday=2, n=2, hour=8, minute=30),
+                    impact="MEDIUM",
+                    asset_classes=all_global,
+                    region="US",
+                )
+            )
+        if (yr, mo) not in fomc_months_covered and mo in (1, 3, 5, 6, 7, 9, 11, 12):
+            events.append(
+                MacroEvent(
+                    name="FOMC Policy Window (Est.)",
+                    timestamp_utc=_nth_weekday_of_month_ny(yr, mo, weekday=2, n=3, hour=14, minute=0),
+                    impact="MEDIUM",
+                    asset_classes=all_global,
+                    region="US",
+                )
+            )
 
     events.sort(key=lambda e: e.timestamp_utc)
     return events
@@ -150,7 +249,7 @@ def generate_macro_events_for_range(
     start_utc: datetime,
     end_utc: datetime,
 ) -> list[MacroEvent]:
-    """Generate recurring high-impact macro windows spanning [start_utc, end_utc] once."""
+    """Generate official/DST-aware macro windows spanning [start_utc, end_utc] once."""
     s = start_utc.astimezone(timezone.utc)
     e = end_utc.astimezone(timezone.utc)
     if e < s:
@@ -188,7 +287,6 @@ def find_post_macro_event(
         if not _event_applies_to_spec(ev, spec):
             continue
         diff_min = (ev.timestamp_utc - now).total_seconds() / 60.0
-        # Inside blackout means hold off rather than tagging as post-event drift
         if -bm <= diff_min <= bm:
             return None
         since_min = -diff_min

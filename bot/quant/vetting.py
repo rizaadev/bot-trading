@@ -90,8 +90,22 @@ def evaluate_pre_trade_vetting(
     checks: list[dict[str, Any]] = []
     failed: list[str] = []
 
-    # 1. Order Book Spread Guard
+    # 1. Live Order Book Availability & Spread Guard
     if orderbook:
+        ob_source = str(orderbook.get("source") or "").upper()
+        if ob_source == "SYNTHETIC_FALLBACK":
+            checks.append(
+                {
+                    "name": "LIVE_ORDERBOOK",
+                    "passed": False,
+                    "value": ob_source,
+                    "threshold": "LIVE L2 REQUIRED",
+                }
+            )
+            failed.append(
+                f"Order book live {symbol} gagal diambil (fallback sintetis) — entry ditahan demi keamanan likuiditas."
+            )
+
         spread_ok = spread_pct <= thr.max_spread_pct
         checks.append(
             {

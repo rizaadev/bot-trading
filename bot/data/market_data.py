@@ -485,6 +485,7 @@ class MarketDataService:
             return {
                 "symbol": sym,
                 "source": source,
+                "is_synthetic": source in ("SYNTHETIC_FALLBACK", "OFFLINE_SYNTHETIC", "MARKET_QUOTE_BOOK"),
                 "bids": bids_out,
                 "asks": asks_out,
                 "best_bid": round(best_bid, 6),
@@ -535,7 +536,11 @@ class MarketDataService:
             a_usd = base_notional * lvl_mult * (1.0 - bias)
             syn_bids.append([b_px, b_usd / b_px])
             syn_asks.append([a_px, a_usd / a_px])
-        source_label = "MARKET_QUOTE_BOOK" if (not self.offline_mode and not spec.has_orderbook) else "SYNTHETIC_FALLBACK"
+        source_label = (
+            "OFFLINE_SYNTHETIC"
+            if self.offline_mode
+            else ("MARKET_QUOTE_BOOK" if not spec.has_orderbook else "SYNTHETIC_FALLBACK")
+        )
         return _pack_book(syn_bids, syn_asks, source=source_label)
 
     @staticmethod
@@ -593,6 +598,7 @@ class MarketDataService:
                                         "side": side_u,
                                         "ts_ms": ts_ms,
                                         "time_str": t_str,
+                                        "is_synthetic": False,
                                     }
                                 )
                             if out:
@@ -625,6 +631,7 @@ class MarketDataService:
                     "side": side_u,
                     "ts_ms": ts_ms,
                     "time_str": t_str,
+                    "is_synthetic": True,
                 }
             )
         return out_syn

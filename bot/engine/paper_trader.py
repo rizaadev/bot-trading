@@ -205,6 +205,7 @@ class PaperTradingEngine:
         self.model_manager.sl_atr_mult = self.config.atr_sl_mult
         self.drift_monitor.retrain_interval_days = self.config.retrain_interval_days
         self.drift_monitor.drift_accuracy_drop_pct = self.config.drift_accuracy_drop_pct
+        self.drift_monitor.min_evaluated_predictions = self.config.drift_min_evaluated_predictions
         self.gemini_validator.reconfigure(
             api_key=self.config.effective_gemini_key(),
             model_name=self.config.gemini_model,
@@ -723,6 +724,31 @@ class PaperTradingEngine:
         state = self.db.get_account_state()
         open_positions = self.db.get_positions()
         report = self.broker.reconcile_portfolio(open_positions, state["cash"])
+
+        # Auto-reconcile positions that were closed externally on the exchange (e.g. native SL/TP hit offline)
+        if report.closed_externally and self.broker.mode != "PAPER_LOCAL":
+            pos_by_sym = {p["symbol"]: p for p in open_positions}
+            for ext in list(report.closed_externally):
+                sym = str(ext.get("symbol") or "").upper()
+                p = pos_by_sym.get(sym)
+                if p is None:
+                    continue
+                try:
+                    exit_px = float(self.market_data.fetch_ticker_price(sym))
+                except Exception:  # noqa: BLE001
+                    exit_px = float(self.last_prices.get(sym, p["entry_price"]))
+                if exit_px <= 0.0:
+                    exit_px = float(p["entry_price"])
+                try:
+                    self._close_position_sync(
+                        p,
+                        raw_exit_price=exit_px,
+                        reason="EXCHANGE_EXTERNAL_CLOSE",
+                        skip_broker_exec=True,
+                    )
+                    logger.info("Reconciled external exchange close for %s @ %.4f", sym, exit_px)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed reconciling external close for %s: %s", sym, exc)
 
         # Auto-rearm missing exchange-native SL orders on open positions
         if report.missing_sl_symbols and self.broker.mode != "PAPER_LOCAL":
@@ -1468,6 +1494,9 @@ class PaperTradingEngine:
                 "active_strategy": ml_snap.active_strategy,
                 "crew_strategy": crew_sel.strategy_id,
                 "regime_size_factor": ml_snap.regime_size_factor,
+                "oos_roc_auc": model_quality.get("oos_roc_auc"),
+                "oos_brier_score": model_quality.get("oos_brier_score"),
+                "model_quality_ok": model_quality.get("passed"),
             }
             held_pos = self.db.get_position(sym)
 
@@ -1524,6 +1553,8 @@ class PaperTradingEngine:
                     derivatives=deriv_snap,
                     ensemble_info=ensemble_info,
                     action_context="SHORT_EXIT" if held_side == "SHORT" else "LONG_EXIT",
+                    orderbook=ob_snap,
+                    macro_context=macro_guard.to_dict(),
                 )
                 close_action = "BUY_CLOSED" if held_side == "SHORT" else "SELL_CLOSED"
                 close_reason = "ML_BUY_EXIT" if held_side == "SHORT" else "ML_SELL_SIGNAL"
@@ -1659,6 +1690,8 @@ class PaperTradingEngine:
                     derivatives=deriv_snap,
                     ensemble_info=ensemble_info,
                     action_context="SHORT_ENTRY" if entry_pos_side == "SHORT" else "LONG_ENTRY",
+                    orderbook=ob_snap,
+                    macro_context=macro_guard.to_dict(),
                 )
 
                 if env.result.decision == "VETO" or env.result.size_multiplier <= 0.0:
@@ -2041,6 +2074,9 @@ class PaperTradingEngine:
             "active_strategy": ml_snap.active_strategy,
             "crew_strategy": crew_sel.strategy_id,
             "regime_size_factor": ml_snap.regime_size_factor,
+            "oos_roc_auc": model_quality.get("oos_roc_auc"),
+            "oos_brier_score": model_quality.get("oos_brier_score"),
+            "model_quality_ok": model_quality.get("passed"),
         }
         news = self.news_feed.fetch_recent_news(sym, limit=6)
         env = self.gemini_validator.validate_signal(
@@ -2053,6 +2089,9 @@ class PaperTradingEngine:
             force_refresh=True,
             derivatives=deriv_snap,
             ensemble_info=ensemble_info,
+            action_context="DEEP_ANALYSIS" if eff_signal == "HOLD" else ("SHORT_ENTRY" if eff_signal == "SELL" and self.config.market_type == "futures" else "LONG_ENTRY"),
+            orderbook=ob_snap,
+            macro_context=macro_guard.to_dict(),
         )
         log_id = self.db.insert_ai_log(
             symbol=sym,
@@ -2076,6 +2115,25 @@ class PaperTradingEngine:
         self.pipeline_tracker.update("EV_KELLY", "OK" if ev_preview.approved else "WARN", sym, f"EV {ev_preview.expected_value_pct * 100:+.2f}%")
         self.pipeline_tracker.update("AI_VALIDATOR", "OK" if env.result.decision != "VETO" else "BLOCKED", sym, f"{env.result.decision} ({env.source})")
         self._persist_quant_telemetry()
+        deep_analysis = self._build_deep_analysis_brief(
+            symbol=sym,
+            timeframe=tf,
+            price=price,
+            eff_signal=eff_signal,
+            eff_prob_up=eff_prob_up,
+            ml_snap=ml_snap,
+            bayes_res=bayes_res.to_dict(),
+            ev_eval=ev_preview.to_dict(),
+            vet=vet_preview.to_dict(),
+            model_quality=model_quality,
+            macro_guard=macro_guard.to_dict(),
+            orderbook=ob_snap,
+            derivatives=deriv_snap,
+            stop_loss=preview_sl,
+            take_profit=preview_tp,
+            ai_reasoning=env.result.reasoning,
+            ai_decision=env.result.decision,
+        )
         self.latest_scans[sym] = {
             "symbol": sym,
             "timeframe": tf,
@@ -2092,6 +2150,8 @@ class PaperTradingEngine:
             "bayesian": bayes_res.to_dict(),
             "ev_evaluation": ev_preview.to_dict(),
             "vetting": vet_preview.to_dict(),
+            "model_quality": model_quality,
+            "deep_analysis": deep_analysis,
             "regime_size_factor": ml_snap.regime_size_factor,
             "signal": eff_signal,
             "raw_ml_signal": ml_snap.signal,
@@ -2112,6 +2172,7 @@ class PaperTradingEngine:
             "ev_evaluation": ev_preview.to_dict(),
             "vetting": vet_preview.to_dict(),
             "model_quality": model_quality,
+            "deep_analysis": deep_analysis,
             "crew_selection": crew_sel.to_dict(),
             "orderbook": ob_snap,
             "derivatives": deriv_snap,
@@ -2119,6 +2180,104 @@ class PaperTradingEngine:
             "validation": env.result.model_dump(),
             "model_used": env.model_used,
             "source": env.source,
+        }
+
+    @staticmethod
+    def _build_deep_analysis_brief(
+        *,
+        symbol: str,
+        timeframe: str,
+        price: float,
+        eff_signal: str,
+        eff_prob_up: float,
+        ml_snap: Any,
+        bayes_res: dict[str, Any],
+        ev_eval: dict[str, Any],
+        vet: dict[str, Any],
+        model_quality: dict[str, Any],
+        macro_guard: dict[str, Any],
+        orderbook: dict[str, Any] | None,
+        derivatives: dict[str, Any] | None,
+        stop_loss: float,
+        take_profit: float,
+        ai_reasoning: str,
+        ai_decision: str,
+    ) -> dict[str, Any]:
+        """Synthesize multi-angle structured analyst brief grounded strictly in live metrics."""
+        tech = ml_snap.technicals or {}
+        mtf4 = float(tech.get("mtf_4x_ema_trend", 0.0) or 0.0)
+        mtf16 = float(tech.get("mtf_16x_ema_trend", 0.0) or 0.0)
+        eff_ratio = float(tech.get("efficiency_ratio_14", 0.5) or 0.5)
+        rsi = float(tech.get("rsi_14", 50.0) or 50.0)
+        adx = float(tech.get("adx_14", 20.0) or 20.0)
+        btc_rs = float(tech.get("btc_rel_strength_12", 0.0) or 0.0)
+
+        mtf_bias = (
+            "BULLISH_ALIGNED"
+            if mtf4 > 0 and mtf16 > 0
+            else ("BEARISH_ALIGNED" if mtf4 < 0 and mtf16 < 0 else "MIXED_TRANSITION")
+        )
+        auc = model_quality.get("oos_roc_auc")
+        edge_grade = (
+            "HIGH_CONVICTION"
+            if (model_quality.get("passed") and auc is not None and float(auc) >= 0.55 and ev_eval.get("approved"))
+            else ("MODERATE" if (model_quality.get("passed") and ev_eval.get("approved")) else "DEFENSIVE_NO_EDGE")
+        )
+        risks: list[str] = []
+        if not model_quality.get("passed", True):
+            risks.append(str(model_quality.get("reason") or "Model Quality Gate tidak lolos"))
+        if not vet.get("passed", True):
+            risks.append(str(vet.get("summary") or "Vetting mikrostruktur gagal"))
+        if not ev_eval.get("approved", True):
+            risks.append(str(ev_eval.get("reason") or "EV_net negatif / di bawah ambang"))
+        if not macro_guard.get("allowed", True):
+            risks.append(str(macro_guard.get("reason") or "Macro blackout aktif"))
+        if orderbook and orderbook.get("is_synthetic"):
+            risks.append(f"Orderbook bukan L2 bursa langsung ({orderbook.get('source')})")
+        if rsi >= 70:
+            risks.append(f"RSI overbought ({rsi:.1f})")
+        elif rsi <= 30:
+            risks.append(f"RSI oversold ({rsi:.1f})")
+
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "stance": f"{eff_signal} ({edge_grade})",
+            "ai_verdict": ai_decision,
+            "mtf_structure": {
+                "bias": mtf_bias,
+                "regime": ml_snap.regime,
+                "mtf_4x_ema_trend": round(mtf4, 5),
+                "mtf_16x_ema_trend": round(mtf16, 5),
+                "efficiency_ratio": round(eff_ratio, 3),
+                "adx_14": round(adx, 2),
+                "rsi_14": round(rsi, 2),
+                "btc_rel_strength_12": round(btc_rs, 5),
+            },
+            "statistical_edge": {
+                "prior_prob": round(float(bayes_res.get("prior_prob", ml_snap.prob_up)), 4),
+                "posterior_prob": round(float(eff_prob_up), 4),
+                "oos_roc_auc": auc,
+                "oos_brier_score": model_quality.get("oos_brier_score"),
+                "quality_passed": bool(model_quality.get("passed", True)),
+                "ev_net_pct": ev_eval.get("expected_value_pct"),
+                "rr_ratio": ev_eval.get("rr_ratio"),
+            },
+            "microstructure_and_macro": {
+                "orderbook_source": (orderbook or {}).get("source", "NONE"),
+                "spread_pct": round(float((orderbook or {}).get("spread_pct", 0.0)) * 100.0, 4),
+                "obi": round(float((orderbook or {}).get("obi", 0.0)), 3),
+                "funding_rate_bps": (derivatives or {}).get("funding_rate_bps", 0.0),
+                "fear_greed": (derivatives or {}).get("fear_greed_value", 50),
+                "macro_status": macro_guard.get("reason", "Normal"),
+            },
+            "levels": {
+                "spot_price": round(price, 6),
+                "invalidation_sl": round(stop_loss, 6),
+                "target_tp": round(take_profit, 6),
+            },
+            "key_risks": risks or ["Tidak ada pelanggaran guardrail saat ini."],
+            "analyst_summary": ai_reasoning,
         }
 
     def manual_open_position_sync(

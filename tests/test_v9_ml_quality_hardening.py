@@ -177,3 +177,146 @@ def test_sync_exchange_capital_rebases_to_free_usdt_when_total_exceeds_free(tmp_
     assert summary["drawdown_pct"] == pytest.approx(0.0, abs=0.01)
     assert summary["circuit_breaker_ok"] is True
 
+
+def test_macro_calendar_uses_official_fomc_cpi_dates_and_dst():
+    from bot.quant.macro_calendar import evaluate_macro_event_guard, generate_recurring_macro_events
+
+    # Dec 9, 2026 19:00 UTC is an official FOMC decision day (EST: 14:00 NY = 19:00 UTC)
+    fomc_dec = evaluate_macro_event_guard(
+        "BTC/USDT",
+        now_utc=datetime(2026, 12, 9, 18, 50, tzinfo=timezone.utc),
+        enabled=True,
+        blackout_minutes=30,
+    )
+    assert fomc_dec.allowed is False
+    assert "FOMC" in (fomc_dec.active_event or {}).get("name", "")
+
+    # Dec 10, 2026 13:30 UTC is official BLS CPI (Thursday, not 2nd Wednesday!)
+    cpi_dec = evaluate_macro_event_guard(
+        "BTC/USDT",
+        now_utc=datetime(2026, 12, 10, 13, 25, tzinfo=timezone.utc),
+        enabled=True,
+        blackout_minutes=30,
+    )
+    assert cpi_dec.allowed is False
+    assert "CPI" in (cpi_dec.active_event or {}).get("name", "")
+
+    # June 17, 2026 is EDT (UTC-4) -> FOMC at 14:00 ET = 18:00 UTC
+    fomc_jun = evaluate_macro_event_guard(
+        "BTC/USDT",
+        now_utc=datetime(2026, 6, 17, 17, 50, tzinfo=timezone.utc),
+        enabled=True,
+        blackout_minutes=30,
+    )
+    assert fomc_jun.allowed is False
+    assert "FOMC" in (fomc_jun.active_event or {}).get("name", "")
+
+    # No fake FOMC meetings in months without scheduled FOMC (e.g. Feb or Aug 2026)
+    events_2026 = generate_recurring_macro_events(datetime(2026, 8, 1, tzinfo=timezone.utc), months_ahead=0)
+    aug_fomc = [e for e in events_2026 if "FOMC" in e.name and e.timestamp_utc.month == 8]
+    assert aug_fomc == []
+
+
+def test_vetting_rejects_synthetic_fallback_orderbook_in_live_mode_and_marks_synthetic(tmp_path):
+    from bot.quant.vetting import VettingThresholds, evaluate_pre_trade_vetting
+
+    syn_live_ob = {
+        "source": "SYNTHETIC_FALLBACK",
+        "is_synthetic": True,
+        "spread_pct": 0.0004,
+        "bid_depth_usd": 50_000.0,
+        "ask_depth_usd": 50_000.0,
+        "obi": 0.0,
+    }
+    res = evaluate_pre_trade_vetting("BTC/USDT", "LONG", orderbook=syn_live_ob, thresholds=VettingThresholds())
+    assert res.passed is False
+    assert any(c["name"] == "LIVE_ORDERBOOK" and not c["passed"] for c in res.checks)
+
+    # Offline synthetic & non-L2 market quote books remain allowed when spread/depth pass
+    offline_ob = {**syn_live_ob, "source": "OFFLINE_SYNTHETIC"}
+    res_off = evaluate_pre_trade_vetting("BTC/USDT", "LONG", orderbook=offline_ob, thresholds=VettingThresholds())
+    assert res_off.passed is True
+
+    db = Database(tmp_path / "md.db")
+    md = MarketDataService(db=db, offline_mode=True)
+    ob = md.fetch_order_book("BTC/USDT", depth=5)
+    assert ob["is_synthetic"] is True
+    assert ob["source"] == "OFFLINE_SYNTHETIC"
+    trades = md.fetch_recent_trades("BTC/USDT", limit=5)
+    assert trades and all(t["is_synthetic"] is True for t in trades)
+
+
+def test_reconcile_auto_closes_ghost_position_and_deep_analysis_brief(tmp_path, monkeypatch):
+    from bot.broker.execution import ReconciliationReport
+
+    cfg = BotConfig(
+        data_dir=tmp_path / "rec_db",
+        execution_mode="EXCHANGE_TESTNET",
+        testnet_exchange="bybit",
+        market_type="futures",
+    )
+    cfg.ensure_dirs()
+    db = Database(cfg.db_path, initial_capital=100.0)
+    db.update_account_state(initial_capital=100.0, cash=80.0, peak_equity=100.0, day_start_equity=100.0)
+    db.upsert_position(
+        symbol="SUI/USDT",
+        qty=40.0,
+        entry_price=0.50,
+        stop_loss=0.47,
+        take_profit=0.56,
+        highest_price=0.50,
+        atr_at_entry=0.015,
+        broker_mode="EXCHANGE_TESTNET",
+        side="LONG",
+        leverage=2,
+        margin_used=10.0,
+    )
+    md = MarketDataService(db=db, exchange_id="binance", offline_mode=True)
+    news = NewsFeedService(offline_mode=True)
+    ml = SignalModelManager(models_dir=cfg.models_dir)
+    gem = GeminiTradeValidator(api_key="")
+    rm = RiskManager(RiskParams(market_type="futures", leverage=2))
+    engine = PaperTradingEngine(cfg, db, md, news, ml, gem, rm)
+
+    monkeypatch.setattr(
+        engine.broker,
+        "reconcile_portfolio",
+        lambda local_pos, cash: ReconciliationReport(
+            mode="EXCHANGE_TESTNET",
+            exchange="bybit",
+            synced=False,
+            timestamp="2026-12-06T00:00:00+00:00",
+            closed_externally=[{"symbol": "SUI/USDT", "side": "LONG", "local_qty": 40.0, "exchange_qty": 0.0}],
+            discrepancies=["SUI/USDT (LONG): posisi futures tertutup di exchange."],
+        ),
+    )
+    monkeypatch.setattr(engine.market_data, "fetch_ticker_price", lambda sym: 0.55)
+
+    rep = engine.reconcile_exchange_sync()
+    assert len(rep["closed_externally"]) == 1
+    assert db.get_position("SUI/USDT") is None
+    closed_trades = db.get_trades(limit=5)
+    assert len(closed_trades) == 1
+    assert closed_trades[0]["reason"] == "EXCHANGE_EXTERNAL_CLOSE"
+    assert closed_trades[0]["realized_pnl"] > 0
+
+    # Deep analysis brief & anti-hallucination prompt check
+    prompt_no_search = GeminiTradeValidator._build_prompt(
+        symbol="SUI/USDT",
+        timeframe="1h",
+        ml_signal="BUY",
+        ml_prob_up=0.61,
+        technicals={"close": 0.55, "mtf_4x_ema_trend": 0.01, "mtf_16x_ema_trend": 0.02, "rsi_14": 54.0},
+        news_items=[],
+        ensemble_info={"oos_roc_auc": 0.565, "oos_brier_score": 0.239, "ev_net_pct": 0.45},
+        search_active=False,
+    )
+    assert "DILARANG mengarang berita" in prompt_no_search
+    assert "OOS AUC=0.565" in prompt_no_search
+
+    analysis = engine.analyze_symbol_sync("SUI/USDT")
+    assert "deep_analysis" in analysis
+    assert analysis["deep_analysis"]["mtf_structure"]["bias"] in ("BULLISH_ALIGNED", "BEARISH_ALIGNED", "MIXED_TRANSITION")
+    assert "levels" in analysis["deep_analysis"] and "key_risks" in analysis["deep_analysis"]
+
+
