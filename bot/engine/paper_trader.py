@@ -2786,11 +2786,17 @@ class PaperTradingEngine:
             raise ValueError("Saldo USDT di akun bursa masih 0. Pastikan akun Testnet/Live memiliki saldo USDT.")
         open_pos = self.db.get_positions()
         if not open_pos:
+            # Use tradable free USDT as the baseline when flat so locked/external UTA collateral
+            # (e.g. Bybit total > free) never triggers a false daily-loss / drawdown circuit breaker.
+            synced_cash = usdt_free if usdt_free > 0 else usdt_total
             self.db.update_account_state(
-                initial_capital=usdt_total,
-                cash=usdt_free if usdt_free > 0 else usdt_total,
-                peak_equity=usdt_total,
-                day_start_equity=usdt_total,
+                initial_capital=synced_cash,
+                cash=synced_cash,
+                peak_equity=synced_cash,
+                day_start_equity=synced_cash,
+                day_start_date=utc_today_str(),
+                consecutive_losses=0,
+                loss_cooldown_until="",
             )
         else:
             open_margin_total = sum(
@@ -2808,7 +2814,23 @@ class PaperTradingEngine:
                 synced_cash = max(0.0, usdt_total - open_margin_total)
             else:
                 synced_cash = usdt_free if usdt_free > 0 else usdt_total
-            self.db.update_account_state(cash=synced_cash)
+
+            old_state = self.db.get_account_state()
+            old_eq = self._compute_equity(float(old_state.get("cash", 0.0) or 0.0), open_pos)
+            new_eq = self._compute_equity(synced_cash, open_pos)
+            eq_delta = new_eq - old_eq
+            if abs(eq_delta) >= 0.01:
+                old_init = float(old_state.get("initial_capital", new_eq) or new_eq)
+                old_day = float(old_state.get("day_start_equity", new_eq) or new_eq)
+                old_peak = float(old_state.get("peak_equity", new_eq) or new_eq)
+                self.db.update_account_state(
+                    initial_capital=max(1.0, old_init + eq_delta),
+                    cash=synced_cash,
+                    peak_equity=max(new_eq, old_peak + eq_delta),
+                    day_start_equity=max(1.0, old_day + eq_delta),
+                )
+            else:
+                self.db.update_account_state(cash=synced_cash)
         return {
             "synced": True,
             "usdt_free": round(usdt_free, 2),

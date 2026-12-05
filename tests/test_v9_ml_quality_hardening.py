@@ -132,3 +132,48 @@ def test_config_supports_deep_history_and_quality_gate_fields():
     assert pub["enable_model_quality_gate"] is True
     assert pub["min_model_oos_auc"] == 0.52
     assert pub["max_model_brier_score"] == 0.25
+
+
+def test_sync_exchange_capital_rebases_to_free_usdt_when_total_exceeds_free(tmp_path, monkeypatch):
+    """Bybit UTA can report total > free (e.g. locked collateral); syncing when flat must not trip daily loss."""
+    cfg = BotConfig(
+        data_dir=tmp_path / "data",
+        execution_mode="EXCHANGE_TESTNET",
+        testnet_exchange="bybit",
+        market_type="futures",
+        max_daily_loss_pct=0.04,
+        max_total_drawdown_pct=0.15,
+    )
+    cfg.ensure_dirs()
+    db = Database(cfg.db_path, initial_capital=484.02)
+    md = MarketDataService(db=db, exchange_id="binance", offline_mode=True)
+    news = NewsFeedService(offline_mode=True)
+    ml = SignalModelManager(models_dir=cfg.models_dir)
+    gem = GeminiTradeValidator(api_key="")
+    rm = RiskManager(RiskParams(max_daily_loss_pct=0.04, max_total_drawdown_pct=0.15, market_type="futures"))
+    engine = PaperTradingEngine(cfg, db, md, news, ml, gem, rm)
+
+    monkeypatch.setattr(
+        engine,
+        "get_exchange_balance_snapshot",
+        lambda force=False: {
+            "active": True,
+            "mode": "EXCHANGE_TESTNET",
+            "exchange": "bybit",
+            "market_type": "futures",
+            "connected": True,
+            "usdt_free": 40.99,
+            "usdt_total": 484.02,
+            "balances": {"USDT": {"total": 484.02, "free": 40.99}},
+        },
+    )
+
+    res = engine.sync_capital_from_exchange_sync()
+    summary = res["summary"]
+    assert summary["cash"] == pytest.approx(40.99, abs=0.01)
+    assert summary["initial_capital"] == pytest.approx(40.99, abs=0.01)
+    assert summary["peak_equity"] == pytest.approx(40.99, abs=0.01)
+    assert summary["daily_pnl_pct"] == pytest.approx(0.0, abs=0.01)
+    assert summary["drawdown_pct"] == pytest.approx(0.0, abs=0.01)
+    assert summary["circuit_breaker_ok"] is True
+
