@@ -1,6 +1,6 @@
 """Octaviq v7.3 Quantitative Intelligence Modules (Bayesian Fusion, EV/Kelly, Vetting, Crew, Telemetry)."""
 
-from bot.quant.ev_kelly import EVEvaluation, evaluate_ev_and_kelly
+from bot.quant.ev_kelly import EVEvaluation, compute_side_win_prob, evaluate_ev_and_kelly
 from bot.quant.macro_calendar import (
     MacroEvent,
     MacroGuardResult,
@@ -28,6 +28,7 @@ __all__ = [
     "BayesianFusionResult",
     "bayesian_fuse_probability",
     "EVEvaluation",
+    "compute_side_win_prob",
     "evaluate_ev_and_kelly",
     "VettingThresholds",
     "VettingResult",

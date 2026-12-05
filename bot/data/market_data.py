@@ -350,8 +350,9 @@ class MarketDataService:
                     since = now_ms - (limit + 5) * step_ms
                     all_bars: list[list[Any]] = []
                     per_call = 1000 if ex_id == "binance" else 500
+                    max_batches = max(12, (limit // per_call) + 4)
                     cursor = since
-                    for _ in range(12):
+                    for _ in range(max_batches):
                         batch = client.fetch_ohlcv(
                             symbol, timeframe=timeframe, since=cursor, limit=per_call
                         )

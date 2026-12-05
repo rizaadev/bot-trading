@@ -43,6 +43,31 @@ class EVEvaluation:
         }
 
 
+def compute_side_win_prob(
+    prob_up: float,
+    side: str = "LONG",
+    model_metrics: dict[str, Any] | None = None,
+) -> float:
+    """Map P(long_tp) to side-specific win probability without asymmetric triple-barrier SHORT inflation."""
+    p_up = max(0.01, min(0.99, float(prob_up)))
+    if str(side).upper() != "SHORT":
+        return p_up
+
+    metrics = model_metrics if isinstance(model_metrics, dict) else {}
+    labeling_mode = str(metrics.get("labeling_mode") or "").lower()
+    raw_pos_rate = metrics.get("positive_rate")
+    if labeling_mode == "triple_barrier" and raw_pos_rate is not None:
+        try:
+            pos_rate = float(raw_pos_rate)
+            if math.isfinite(pos_rate) and 0.05 < pos_rate < 0.45:
+                # Under asymmetric triple-barrier (e.g. TP > SL), 1 - P(long_tp) includes sideways expiries.
+                # Center neutral SHORT probability at 0.50 when prob_up == base positive_rate.
+                return max(0.05, min(0.90, 0.50 + (pos_rate - p_up)))
+        except (TypeError, ValueError):
+            pass
+    return max(0.01, min(0.99, 1.0 - p_up))
+
+
 def evaluate_ev_and_kelly(
     win_prob: float,
     entry_price: float,

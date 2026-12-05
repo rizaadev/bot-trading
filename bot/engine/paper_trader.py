@@ -25,7 +25,7 @@ from bot.database import Database, utc_now_iso, utc_today_str
 from bot.engine.scanner import DynamicPairScanner
 from bot.features.indicators import merge_btc_context_causal
 from bot.ml.drift_monitor import ModelDriftMonitor
-from bot.ml.model import SignalModelManager
+from bot.ml.model import SignalModelManager, evaluate_model_quality
 from bot.notifications.notifier import NotificationService
 from bot.notifications.telegram_bot import TelegramCommandBot
 from bot.ops.production import backup_sqlite_database, list_backups
@@ -36,6 +36,7 @@ from bot.quant import (
     bayesian_fuse_probability,
     build_crew_overview,
     compute_equity_milestones,
+    compute_side_win_prob,
     compute_watchlist_correlation_matrix,
     evaluate_ev_and_kelly,
     evaluate_macro_event_guard,
@@ -1388,7 +1389,13 @@ class PaperTradingEngine:
                 macro_post_event=macro_guard.post_event,
             )
             preview_side = "SHORT" if (eff_signal == "SELL" and self.config.market_type == "futures") else "LONG"
-            preview_win_p = (1.0 - eff_prob_up) if preview_side == "SHORT" else eff_prob_up
+            preview_win_p = compute_side_win_prob(eff_prob_up, side=preview_side, model_metrics=ml_snap.model_metrics)
+            model_quality = evaluate_model_quality(
+                ml_snap.model_metrics,
+                min_oos_auc=self.config.min_model_oos_auc,
+                max_brier_score=self.config.max_model_brier_score,
+                enabled=self.config.enable_model_quality_gate,
+            )
             safe_atr = max(float(ml_snap.atr or 0.0), live_price * 0.004)
             stop_dist = max(
                 safe_atr
@@ -1488,6 +1495,7 @@ class PaperTradingEngine:
                 "bayesian": bayes_res.to_dict(),
                 "ev_evaluation": ev_preview.to_dict(),
                 "vetting": vet_preview.to_dict(),
+                "model_quality": model_quality,
                 "regime_size_factor": ml_snap.regime_size_factor,
                 "signal": eff_signal,
                 "raw_ml_signal": ml_snap.signal,
@@ -1553,6 +1561,12 @@ class PaperTradingEngine:
                 if not fresh_ok:
                     self.funnel_tracker.record_rejection("STALE_DATA")
                     events.append({"symbol": sym, "action": "STALE_DATA_BLOCKED", "reason": fresh_msg})
+                    continue
+
+                if not model_quality["passed"]:
+                    self.funnel_tracker.record_rejection("MODEL_QUALITY_BLOCKED")
+                    self.pipeline_tracker.update("ML_BAYES", "BLOCKED", sym, model_quality["reason"])
+                    events.append({"symbol": sym, "action": "MODEL_QUALITY_BLOCKED", "reason": model_quality["reason"]})
                     continue
 
                 state = self.db.get_account_state()
@@ -1688,7 +1702,7 @@ class PaperTradingEngine:
                 )
 
                 fx_rate = self._fx_rate(sym)
-                side_win_prob = (1.0 - eff_prob_up) if entry_pos_side == "SHORT" else eff_prob_up
+                side_win_prob = compute_side_win_prob(eff_prob_up, side=entry_pos_side, model_metrics=ml_snap.model_metrics)
                 planner = (
                     self.risk_manager.plan_short_entry
                     if entry_pos_side == "SHORT"
@@ -1979,8 +1993,14 @@ class PaperTradingEngine:
         tp_dist = max(safe_atr * self.risk_manager.params.atr_tp_mult, stop_dist * 1.4)
         preview_sl = (price + stop_dist) if preview_side == "SHORT" else max(price - stop_dist, price * 0.5)
         preview_tp = max(price - tp_dist, price * 0.05) if preview_side == "SHORT" else (price + tp_dist)
+        model_quality = evaluate_model_quality(
+            ml_snap.model_metrics,
+            min_oos_auc=self.config.min_model_oos_auc,
+            max_brier_score=self.config.max_model_brier_score,
+            enabled=self.config.enable_model_quality_gate,
+        )
         ev_preview = evaluate_ev_and_kelly(
-            win_prob=(1.0 - eff_prob_up) if preview_side == "SHORT" else eff_prob_up,
+            win_prob=compute_side_win_prob(eff_prob_up, side=preview_side, model_metrics=ml_snap.model_metrics),
             entry_price=price,
             stop_loss=preview_sl,
             take_profit=preview_tp,
@@ -2091,6 +2111,7 @@ class PaperTradingEngine:
             "bayesian": bayes_res.to_dict(),
             "ev_evaluation": ev_preview.to_dict(),
             "vetting": vet_preview.to_dict(),
+            "model_quality": model_quality,
             "crew_selection": crew_sel.to_dict(),
             "orderbook": ob_snap,
             "derivatives": deriv_snap,

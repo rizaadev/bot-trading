@@ -156,6 +156,7 @@ class SettingsUpdateRequest(BaseModel):
     exchange_id: str | None = None
     watchlist: list[str] | None = None
     timeframe: Literal["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"] | None = None
+    history_bars: int | None = Field(default=None, ge=300, le=10000)
     enable_derivatives_features: bool | None = None
     enable_ws_market_stream: bool | None = None
     enable_user_data_ws: bool | None = None
@@ -163,6 +164,9 @@ class SettingsUpdateRequest(BaseModel):
     labeling_mode: Literal["triple_barrier", "forward_return"] | None = None
     enable_alpha_features: bool | None = None
     enable_prob_calibration: bool | None = None
+    enable_model_quality_gate: bool | None = None
+    min_model_oos_auc: float | None = Field(default=None, ge=0.45, le=0.75)
+    max_model_brier_score: float | None = Field(default=None, ge=0.10, le=0.50)
 
     market_type: Literal["spot", "futures"] | None = None
     enable_short_selling: bool | None = None

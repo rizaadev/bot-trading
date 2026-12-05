@@ -85,7 +85,7 @@ class BotConfig(BaseSettings):
     exchange_id: str = Field(default="binance")
     watchlist: str = Field(default="BTC/USDT,ETH/USDT,SOL/USDT")
     timeframe: str = Field(default="1h")
-    history_bars: int = Field(default=1000, ge=300, le=5000)
+    history_bars: int = Field(default=3000, ge=300, le=10000)
     enable_derivatives_features: bool = Field(default=True)
     enable_ws_market_stream: bool = Field(default=True)
     enable_user_data_ws: bool = Field(default=True)
@@ -101,6 +101,9 @@ class BotConfig(BaseSettings):
     labeling_mode: Literal["triple_barrier", "forward_return"] = Field(default="triple_barrier")
     enable_alpha_features: bool = Field(default=True)
     enable_prob_calibration: bool = Field(default=True)
+    enable_model_quality_gate: bool = Field(default=True)
+    min_model_oos_auc: float = Field(default=0.51, ge=0.45, le=0.75)
+    max_model_brier_score: float = Field(default=0.26, ge=0.10, le=0.50)
 
     # Market Type & Perpetual Futures Controls
     market_type: Literal["spot", "futures"] = Field(default="spot")
@@ -397,6 +400,7 @@ class BotConfig(BaseSettings):
             "exchange_id": self.exchange_id,
             "watchlist": self.watchlist_symbols,
             "timeframe": self.timeframe,
+            "history_bars": self.history_bars,
             "enable_derivatives_features": self.enable_derivatives_features,
             "enable_ws_market_stream": self.enable_ws_market_stream,
             "enable_user_data_ws": self.enable_user_data_ws,
@@ -410,6 +414,9 @@ class BotConfig(BaseSettings):
             "labeling_mode": self.labeling_mode,
             "enable_alpha_features": self.enable_alpha_features,
             "enable_prob_calibration": self.enable_prob_calibration,
+            "enable_model_quality_gate": self.enable_model_quality_gate,
+            "min_model_oos_auc": self.min_model_oos_auc,
+            "max_model_brier_score": self.max_model_brier_score,
             "market_type": self.market_type,
             "enable_short_selling": self.enable_short_selling,
             "futures_leverage": self.futures_leverage,

@@ -13,6 +13,7 @@ from bot.ml.model import SignalModelManager
 from bot.ml.regime import blend_signal_with_regime, summarize_regime_distribution
 from bot.quant import (
     bayesian_fuse_probability,
+    compute_side_win_prob,
     find_post_macro_event,
     generate_macro_events_for_range,
     get_crew_sl_tp_factors,
@@ -587,7 +588,11 @@ def simulate_oos_backtest(
                     pending_tp_factor = crew_sel.tp_mult_factor if enable_strategy_crew else 1.0
                     pending_tp1_factor = crew_sel.tp1_mult_factor if enable_strategy_crew else 1.0
                     pending_trail_factor = crew_sel.trailing_mult_factor if enable_strategy_crew else 1.0
-                    pending_win_prob = eff_prob if sig == "BUY" else (1.0 - eff_prob)
+                    pending_win_prob = compute_side_win_prob(
+                        eff_prob,
+                        side="LONG" if sig == "BUY" else "SHORT",
+                        model_metrics=model_metrics,
+                    )
                     pending_funding_rate = bar_deriv["funding_rate"]
             elif position is not None and position["side"] == "LONG" and sig == "SELL":
                 pending_action = "SELL"

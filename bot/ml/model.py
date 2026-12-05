@@ -19,6 +19,8 @@ import pandas as pd
 import xgboost as xgb
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, brier_score_loss, precision_score, recall_score, roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from bot.features.indicators import (
     ALL_FEATURE_COLUMNS,
@@ -33,6 +35,97 @@ logger = logging.getLogger("octaviq.ml.model")
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Z0-9_-]+")
 _SAFE_TF_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+
+# Calendar encodings, ultra-slow EMA regime proxies, redundant duplicates, and sparse/step-function
+# derivatives (which are already fused causally via Bayesian Signal Fusion & Vetting) overfit ML trees.
+_NOISY_MODEL_FEATURES: frozenset[str] = frozenset(
+    {
+        "sin_hour",
+        "cos_hour",
+        "sin_dow",
+        "cos_dow",
+        "close_vs_ema_200",
+        "mtf_16x_ema_trend",
+        "mtf_16x_dist",
+        "macd_norm",
+        "macd_signal_norm",
+        "stoch_d",
+        "funding_rate_bps",
+        "oi_change_6",
+        "oi_zscore_20",
+        "fng_norm",
+        "fng_change_24",
+    }
+)
+
+
+def evaluate_model_quality(
+    model_metrics: dict[str, Any] | None,
+    min_oos_auc: float = 0.51,
+    max_brier_score: float = 0.26,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Deterministic pre-trade Model Quality Gate checking OOS ROC-AUC and Brier calibration."""
+    metrics = model_metrics if isinstance(model_metrics, dict) else {}
+    has_auc = "oos_roc_auc" in metrics and metrics.get("oos_roc_auc") is not None
+    oos_auc = float(metrics.get("oos_roc_auc", 0.5)) if has_auc else None
+    has_brier = "oos_brier_score" in metrics and metrics.get("oos_brier_score") is not None
+    oos_brier = float(metrics.get("oos_brier_score", 0.25)) if has_brier else None
+    calibrated = bool(metrics.get("calibrated", False))
+
+    if not enabled:
+        return {
+            "passed": True,
+            "enabled": False,
+            "oos_roc_auc": round(oos_auc, 4) if oos_auc is not None else None,
+            "oos_brier_score": round(oos_brier, 4) if oos_brier is not None else None,
+            "calibrated": calibrated,
+            "min_oos_auc": round(float(min_oos_auc), 4),
+            "max_brier_score": round(float(max_brier_score), 4),
+            "reason": "Model Quality Gate dinonaktifkan.",
+        }
+
+    if not has_auc:
+        return {
+            "passed": True,
+            "enabled": True,
+            "oos_roc_auc": None,
+            "oos_brier_score": round(oos_brier, 4) if oos_brier is not None else None,
+            "calibrated": calibrated,
+            "min_oos_auc": round(float(min_oos_auc), 4),
+            "max_brier_score": round(float(max_brier_score), 4),
+            "reason": "Metrik OOS belum tersedia (bypass).",
+        }
+
+    failures: list[str] = []
+    if oos_auc is not None and (not np.isfinite(oos_auc) or oos_auc < float(min_oos_auc)):
+        failures.append(f"OOS AUC {oos_auc:.3f} < batas {float(min_oos_auc):.3f}")
+    if oos_brier is not None and (not np.isfinite(oos_brier) or oos_brier > float(max_brier_score)):
+        failures.append(f"Brier {oos_brier:.3f} > batas {float(max_brier_score):.3f}")
+
+    if failures:
+        return {
+            "passed": False,
+            "enabled": True,
+            "oos_roc_auc": round(oos_auc, 4) if oos_auc is not None else None,
+            "oos_brier_score": round(oos_brier, 4) if oos_brier is not None else None,
+            "calibrated": calibrated,
+            "min_oos_auc": round(float(min_oos_auc), 4),
+            "max_brier_score": round(float(max_brier_score), 4),
+            "reason": f"Model Quality Gate menolak entry: {'; '.join(failures)}.",
+        }
+
+    brier_txt = f", Brier {oos_brier:.3f}" if oos_brier is not None else ""
+    return {
+        "passed": True,
+        "enabled": True,
+        "oos_roc_auc": round(oos_auc, 4) if oos_auc is not None else None,
+        "oos_brier_score": round(oos_brier, 4) if oos_brier is not None else None,
+        "calibrated": calibrated,
+        "min_oos_auc": round(float(min_oos_auc), 4),
+        "max_brier_score": round(float(max_brier_score), 4),
+        "reason": f"Model lolos gate (OOS AUC {oos_auc:.3f}{brier_txt}).",
+    }
 
 
 @dataclass
@@ -95,40 +188,82 @@ class ConstantProbModel:
 
 
 class EnsembleSignalClassifier:
-    """Blended LightGBM + XGBoost binary probability classifier."""
+    """Blended LightGBM + XGBoost + L2 Linear binary probability classifier."""
 
     def __init__(
         self,
         lgbm_model: Any,
         xgb_model: Any | None = None,
         lgbm_weight: float = 0.55,
+        linear_model: Any | None = None,
+        linear_weight: float = 0.30,
+        selected_features: list[str] | None = None,
+        all_features: list[str] | None = None,
     ) -> None:
         self.lgbm_model = lgbm_model
         self.xgb_model = xgb_model
+        self.linear_model = linear_model
         self.lgbm_weight = float(np.clip(lgbm_weight, 0.0, 1.0)) if xgb_model is not None else 1.0
+        self.linear_weight = float(np.clip(linear_weight, 0.0, 0.6)) if linear_model is not None else 0.0
+        self.selected_features = list(selected_features) if selected_features else None
+        self.all_features = list(all_features) if all_features else None
 
         lgb_imp = np.asarray(getattr(lgbm_model, "feature_importances_", []), dtype=float)
         if lgb_imp.sum() > 0:
             lgb_imp = lgb_imp / lgb_imp.sum()
+
         if xgb_model is not None:
             xgb_imp = np.asarray(getattr(xgb_model, "feature_importances_", []), dtype=float)
             if xgb_imp.sum() > 0:
                 xgb_imp = xgb_imp / xgb_imp.sum()
             if len(xgb_imp) == len(lgb_imp):
-                self.feature_importances_ = self.lgbm_weight * lgb_imp + (1.0 - self.lgbm_weight) * xgb_imp
+                gbdt_imp = self.lgbm_weight * lgb_imp + (1.0 - self.lgbm_weight) * xgb_imp
             else:
-                self.feature_importances_ = lgb_imp
+                gbdt_imp = lgb_imp
         else:
-            self.feature_importances_ = lgb_imp
+            gbdt_imp = lgb_imp
+
+        sub_imp = gbdt_imp
+        if linear_model is not None and self.linear_weight > 0.0:
+            lr_step = linear_model.named_steps.get("lr") if hasattr(linear_model, "named_steps") else linear_model
+            coef = np.abs(np.asarray(getattr(lr_step, "coef_", []), dtype=float)).ravel()
+            if coef.sum() > 0 and len(coef) == len(gbdt_imp):
+                coef = coef / coef.sum()
+                sub_imp = (1.0 - self.linear_weight) * gbdt_imp + self.linear_weight * coef
+
+        if self.all_features and self.selected_features and len(sub_imp) == len(self.selected_features):
+            idx_map = {col: idx for idx, col in enumerate(self.all_features)}
+            full_imp = np.zeros(len(self.all_features), dtype=float)
+            for col, imp_val in zip(self.selected_features, sub_imp):
+                pos = idx_map.get(col)
+                if pos is not None:
+                    full_imp[pos] = imp_val
+            self.feature_importances_ = full_imp
+        else:
+            self.feature_importances_ = sub_imp
+
+    def _slice_features(self, x: pd.DataFrame) -> pd.DataFrame:
+        if self.selected_features and isinstance(x, pd.DataFrame):
+            return x[self.selected_features]
+        return x
 
     def predict_components(self, x: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (ensemble_p1, lgbm_p1, xgb_p1) probability arrays."""
-        p_lgb = self.lgbm_model.predict_proba(x)[:, 1]
+        x_in = self._slice_features(x)
+        p_lgb = self.lgbm_model.predict_proba(x_in)[:, 1]
         if self.xgb_model is None:
-            return p_lgb, p_lgb, p_lgb
-        p_xgb = self.xgb_model.predict_proba(x)[:, 1]
-        p_ens = self.lgbm_weight * p_lgb + (1.0 - self.lgbm_weight) * p_xgb
-        return p_ens, p_lgb, p_xgb
+            p_xgb = p_lgb
+            p_gbdt = p_lgb
+        else:
+            p_xgb = self.xgb_model.predict_proba(x_in)[:, 1]
+            p_gbdt = self.lgbm_weight * p_lgb + (1.0 - self.lgbm_weight) * p_xgb
+
+        if self.linear_model is not None and self.linear_weight > 0.0:
+            p_lin = self.linear_model.predict_proba(x_in)[:, 1]
+            p_ens = (1.0 - self.linear_weight) * p_gbdt + self.linear_weight * p_lin
+        else:
+            p_ens = p_gbdt
+        return np.clip(p_ens, 0.01, 0.99), np.clip(p_lgb, 0.01, 0.99), np.clip(p_xgb, 0.01, 0.99)
 
     def predict_proba(self, x: pd.DataFrame) -> np.ndarray:
         p_ens, _, _ = self.predict_components(x)
@@ -274,45 +409,61 @@ def purged_walk_forward_splits(
     return splits
 
 
-def _build_lgbm(random_state: int = 42) -> lgb.LGBMClassifier:
+def _compute_time_decay_weights(n_samples: int, decay_per_720: float = 0.85) -> np.ndarray | None:
+    """Gentle exponential recency weights so long histories stay adaptive to current regimes."""
+    if n_samples < 200 or decay_per_720 >= 1.0:
+        return None
+    ages = np.arange(n_samples - 1, -1, -1, dtype=float)
+    weights = np.power(float(decay_per_720), ages / 720.0)
+    mean_w = float(weights.mean())
+    return (weights / mean_w) if mean_w > 0.0 else None
+
+
+def _build_lgbm(n_samples: int = 500, random_state: int = 42) -> lgb.LGBMClassifier:
+    min_leaf = int(max(20, min(60, n_samples // 30)))
     return lgb.LGBMClassifier(
         objective="binary",
-        n_estimators=160,
-        learning_rate=0.03,
-        num_leaves=15,
-        max_depth=4,
-        min_child_samples=25,
-        subsample=0.8,
+        n_estimators=100,
+        learning_rate=0.025,
+        num_leaves=7,
+        max_depth=3,
+        min_child_samples=min_leaf,
+        subsample=0.75,
         subsample_freq=1,
-        colsample_bytree=0.8,
-        reg_alpha=0.5,
-        reg_lambda=1.0,
-        class_weight="balanced",
+        colsample_bytree=0.65,
+        reg_alpha=1.5,
+        reg_lambda=4.0,
         random_state=random_state,
         verbosity=-1,
         n_jobs=1,
     )
 
 
-def _build_xgb(y_train: np.ndarray, random_state: int = 42) -> xgb.XGBClassifier:
-    pos = float((y_train == 1).sum())
-    neg = float((y_train == 0).sum())
-    spw = (neg / pos) if pos > 0 else 1.0
+def _build_xgb(n_samples: int = 500, random_state: int = 42) -> xgb.XGBClassifier:
+    min_child = float(max(10, min(40, n_samples // 40)))
     return xgb.XGBClassifier(
         objective="binary:logistic",
-        n_estimators=140,
-        learning_rate=0.03,
-        max_depth=4,
-        min_child_weight=15,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=0.5,
-        reg_lambda=1.5,
-        scale_pos_weight=spw,
+        n_estimators=100,
+        learning_rate=0.025,
+        max_depth=3,
+        min_child_weight=min_child,
+        subsample=0.75,
+        colsample_bytree=0.65,
+        reg_alpha=1.5,
+        reg_lambda=4.0,
         eval_metric="logloss",
         random_state=random_state,
         verbosity=0,
         n_jobs=1,
+    )
+
+
+def _build_linear(random_state: int = 42) -> Pipeline:
+    return Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            ("lr", LogisticRegression(C=0.05, max_iter=300, random_state=random_state)),
+        ]
     )
 
 
@@ -328,17 +479,42 @@ def _fit_ensemble(
     if len(unique) < 2:
         return ConstantProbModel(float(unique[0]), n_features=x_train.shape[1])
 
+    all_cols = list(x_train.columns)
+    selected_cols = [c for c in all_cols if c not in _NOISY_MODEL_FEATURES]
+    if not selected_cols:
+        selected_cols = all_cols
+
     def _fit_base(xb: pd.DataFrame, yb: np.ndarray) -> Any:
         u = np.unique(yb)
         if len(u) < 2:
             return ConstantProbModel(float(u[0]), n_features=xb.shape[1])
-        lgbm_clf = _build_lgbm()
-        lgbm_clf.fit(xb, yb)
+        x_sel = xb[selected_cols]
+        sw = _compute_time_decay_weights(len(yb))
+        lgbm_clf = _build_lgbm(n_samples=len(yb))
+        lgbm_clf.fit(x_sel, yb, sample_weight=sw)
         xgb_clf = None
         if enable_xgb:
-            xgb_clf = _build_xgb(yb)
-            xgb_clf.fit(xb, yb)
-        return EnsembleSignalClassifier(lgbm_model=lgbm_clf, xgb_model=xgb_clf, lgbm_weight=lgbm_weight)
+            xgb_clf = _build_xgb(n_samples=len(yb))
+            xgb_clf.fit(x_sel, yb, sample_weight=sw)
+        linear_clf = None
+        try:
+            linear_clf = _build_linear()
+            if sw is not None:
+                linear_clf.fit(x_sel, yb, lr__sample_weight=sw)
+            else:
+                linear_clf.fit(x_sel, yb)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Linear ensemble component skipped: %s", exc)
+            linear_clf = None
+        return EnsembleSignalClassifier(
+            lgbm_model=lgbm_clf,
+            xgb_model=xgb_clf,
+            lgbm_weight=lgbm_weight,
+            linear_model=linear_clf,
+            linear_weight=0.30 if linear_clf is not None else 0.0,
+            selected_features=selected_cols,
+            all_features=all_cols,
+        )
 
     calibrator: LogisticRegression | None = None
     n = len(x_train)
@@ -354,10 +530,14 @@ def _fit_ensemble(
                     sub_base = _fit_base(x_train.iloc[:fit_end], y_sub)
                     p_val, _, _ = sub_base.predict_components(x_train.iloc[cal_start:])
                     logits = _logit_clip(p_val)
-                    lr = LogisticRegression(C=1.0, max_iter=300)
+                    lr = LogisticRegression(C=0.5, max_iter=300)
                     lr.fit(logits, y_cal)
                     if np.isfinite(lr.coef_).all() and float(lr.coef_[0, 0]) > 0.0:
-                        calibrator = lr
+                        p_cal_val = np.clip(lr.predict_proba(logits)[:, 1], 0.01, 0.99)
+                        brier_raw = float(brier_score_loss(y_cal, np.clip(p_val, 0.01, 0.99)))
+                        brier_cal = float(brier_score_loss(y_cal, p_cal_val))
+                        if brier_cal <= brier_raw + 0.005:
+                            calibrator = lr
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Probability calibrator fit failed; using uncalibrated base ensemble: %s", exc)
                     calibrator = None
@@ -509,6 +689,12 @@ class SignalModelManager:
         lgb_auc = float(roc_auc_score(y_oos_true, p_lgb_oos)) if has_both else 0.5
         xgb_auc = float(roc_auc_score(y_oos_true, p_xgb_oos)) if has_both else 0.5
         brier = float(brier_score_loss(y_oos_true, np.clip(p_oos, 0.0, 1.0))) if len(y_oos_true) > 0 else 0.25
+        oos_pos_rate = float(y_oos_true.mean()) if len(y_oos_true) > 0 else 0.5
+        brier_baseline = float(oos_pos_rate * (1.0 - oos_pos_rate))
+        brier_skill = float(1.0 - (brier / max(brier_baseline, 1e-6))) if brier_baseline > 0.0 else 0.0
+        fold_aucs = [float(f["roc_auc"]) for f in fold_metrics]
+        fold_auc_mean = float(np.mean(fold_aucs)) if fold_aucs else 0.5
+        fold_auc_std = float(np.std(fold_aucs)) if fold_aucs else 0.0
 
         final_model = _fit_ensemble(
             x_all,
@@ -519,6 +705,8 @@ class SignalModelManager:
             embargo_bars=embargo,
         )
         is_calibrated = bool(getattr(final_model, "calibrated", False))
+        base_inner = getattr(final_model, "base_model", final_model)
+        active_model_features = len(getattr(base_inner, "selected_features", None) or active_features)
 
         metrics: dict[str, Any] = {
             "symbol": symbol.upper(),
@@ -527,6 +715,7 @@ class SignalModelManager:
             "labeling_mode": self.labeling_mode,
             "calibrated": is_calibrated,
             "feature_count": len(active_features),
+            "active_model_features": active_model_features,
             "trained_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "total_bars": int(len(featured)),
             "usable_samples": int(len(x_all)),
@@ -535,6 +724,10 @@ class SignalModelManager:
             "oos_accuracy": round(float(accuracy_score(y_oos_true, y_oos_pred_50)), 4),
             "oos_roc_auc": round(overall_auc, 4),
             "oos_brier_score": round(brier, 4),
+            "oos_brier_baseline": round(brier_baseline, 4),
+            "oos_brier_skill": round(brier_skill, 4),
+            "fold_auc_mean": round(fold_auc_mean, 4),
+            "fold_auc_std": round(fold_auc_std, 4),
             "lgbm_oos_roc_auc": round(lgb_auc, 4),
             "xgb_oos_roc_auc": round(xgb_auc, 4),
             "oos_buy_precision": round(
@@ -548,6 +741,9 @@ class SignalModelManager:
             "buy_prob_threshold": self.buy_prob_threshold,
             "fold_metrics": fold_metrics,
         }
+        q_check = evaluate_model_quality(metrics)
+        metrics["model_quality_ok"] = bool(q_check["passed"])
+        metrics["model_quality_reason"] = str(q_check["reason"])
 
         importances = np.asarray(
             getattr(final_model, "feature_importances_", np.zeros(len(active_features))),

@@ -217,6 +217,26 @@ class ModelDriftMonitor:
                 ),
             )
 
+        if base_auc < 0.50:
+            return DriftAssessment(
+                symbol=sym,
+                timeframe=timeframe,
+                status="LOW_QUALITY",
+                should_retrain=False,
+                trigger_reason="LOW_AUC_GUARD",
+                model_age_days=age_days,
+                baseline_oos_auc=base_auc,
+                baseline_oos_accuracy=base_acc,
+                evaluated_predictions=n_eval,
+                live_accuracy=live_acc,
+                accuracy_drop=acc_drop,
+                brier_score=brier,
+                message=(
+                    f"Kualitas model {sym} rendah (OOS AUC {base_auc:.3f} < 0.500): "
+                    f"entry otomatis diblokir oleh Model Quality Gate."
+                ),
+            )
+
         return DriftAssessment(
             symbol=sym,
             timeframe=timeframe,
