@@ -1391,6 +1391,310 @@ def test_pro_broker_1s_to_1M_timeframes_limit_open_and_partial_close_api(tmp_pat
         assert len(full.json()["summary"]["positions"]) == 0
 
 
+def test_fase1_position_modify_sl_tp_breakeven_and_readiness_gate(tmp_path):
+    from datetime import datetime, timezone
+
+    cfg = BotConfig(
+        data_dir=tmp_path / "f1_db",
+        auth_enabled=False,
+        min_order_notional=10.0,
+        enable_exchange_native_sl_tp=True,
+    )
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        opened = client.post(
+            "/api/positions/open",
+            json={"symbol": "BTC/USDT", "side": "LONG", "size_multiplier": 1.0, "order_mode": "MARKET"},
+        )
+        assert opened.status_code == 200
+        entry_px = float(opened.json()["entry_price"])
+        mark_px = float(app.state.engine.last_prices.get("BTC/USDT") or entry_px)
+
+        # Invalid SL >= current price rejected
+        bad = client.patch(
+            "/api/positions/BTC%2FUSDT",
+            json={"stop_loss": round(mark_px * 1.15, 2), "take_profit": round(mark_px * 1.30, 2)},
+        )
+        assert bad.status_code == 400
+
+        # Valid custom SL/TP edit succeeds
+        new_sl = round(mark_px * 0.96, 2)
+        new_tp = round(mark_px * 1.12, 2)
+        ok_edit = client.patch(
+            "/api/positions/BTC%2FUSDT",
+            json={"stop_loss": new_sl, "take_profit": new_tp},
+        )
+        assert ok_edit.status_code == 200
+        assert ok_edit.json()["stop_loss"] == pytest.approx(new_sl, rel=1e-4)
+        assert ok_edit.json()["take_profit"] == pytest.approx(new_tp, rel=1e-4)
+
+        # Simulate favorable move +2.5%, then Lock Break-Even moves SL cleanly above entry
+        engine = app.state.engine
+        engine.last_prices["BTC/USDT"] = entry_px * 1.025
+        be_res = client.patch("/api/positions/BTC%2FUSDT", json={"move_to_breakeven": True})
+        assert be_res.status_code == 200
+        assert be_res.json()["stop_loss"] > entry_px
+
+        # Pre-Live Readiness Gate reflects Testnet trades & .db.gz backups accurately
+        db = app.state.db
+        for i in range(20):
+            db.insert_trade(
+                symbol="SOL/USDT",
+                side="LONG",
+                qty=1.0,
+                entry_price=100.0,
+                exit_price=102.0,
+                fee=0.2,
+                slippage_cost=0.05,
+                realized_pnl=1.75 if i % 3 != 0 else -0.60,
+                realized_pnl_pct=1.75 if i % 3 != 0 else -0.60,
+                reason="TAKE_PROFIT",
+                opened_at=datetime.now(timezone.utc).isoformat(),
+                broker_mode="EXCHANGE_TESTNET",
+                order_type="SMART_MAKER",
+                maker_filled=(i % 2 == 0),
+                expected_price=100.1,
+                spread_pct=0.0005,
+            )
+        cfg.backups_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.backups_dir / "trading_bot_20261205_031502.db.gz").write_bytes(b"gz")
+
+        rd = client.get("/api/ops/readiness").json()
+        assert rd["testnet_closed_trades"] >= 20
+        assert rd["testnet_profit_factor"] >= 1.0
+        checks_by_id = {c["id"]: c for c in rd["checks"]}
+        assert checks_by_id["testnet_trades"]["passed"] is True
+        assert checks_by_id["testnet_pf"]["passed"] is True
+        assert checks_by_id["daily_backup"]["passed"] is True
+        assert checks_by_id["native_sl"]["passed"] is True
+
+
+def test_fase1_ai_runtime_demotion_and_probe_model_suggestion(tmp_path):
+    import json as _json
+    import httpx as _httpx
+    from types import SimpleNamespace
+    from bot.ai.gemini_validator import GeminiTradeValidator
+
+    def _handler(req: _httpx.Request) -> _httpx.Response:
+        url = str(req.url)
+        if "api.groq.com" in url and url.endswith("/chat/completions"):
+            return _httpx.Response(
+                404,
+                json={"error": {"message": "The model `bad-model` does not exist", "code": "model_not_found"}},
+            )
+        if "api.groq.com" in url and url.endswith("/models"):
+            return _httpx.Response(200, json={"data": [{"id": "llama-3.1-8b-instant"}]})
+        if "openrouter.ai" in url and url.endswith("/chat/completions"):
+            return _httpx.Response(404, json={"error": {"message": "No endpoints found (unavailable for free)"}})
+        if "openrouter.ai" in url and url.endswith("/models"):
+            return _httpx.Response(
+                200,
+                json={"data": [{"id": "meta-llama/llama-3.3-70b-instruct:free"}]},
+            )
+        if "api.deepseek.com" in url:
+            return _httpx.Response(200, json={
+                "model": "deepseek-chat",
+                "choices": [{"message": {"content": _json.dumps({
+                    "decision": "APPROVE",
+                    "sentiment_score": 0.4,
+                    "confidence": 0.8,
+                    "size_multiplier": 1.0,
+                    "market_regime": "TRENDING_UP",
+                    "key_catalysts": ["Probe"],
+                    "reasoning": "DeepSeek probe OK.",
+                })}}],
+            })
+        return _httpx.Response(500, text="unexpected")
+
+    transport = _httpx.MockTransport(_handler)
+    mock_http = _httpx.Client(transport=transport)
+    val = GeminiTradeValidator(
+        provider_order=["groq", "openrouter", "deepseek"],
+        groq_api_key="gsk_test",
+        groq_model="bad-model",
+        openrouter_api_key="sk-or-v1-test",
+        openrouter_model="stale:free",
+        deepseek_api_key="sk-ds-test",
+        http_client=mock_http,
+    )
+    report = val.probe_configured_providers()
+    by_p = {r["provider"]: r for r in report["results"]}
+    assert by_p["groq"]["ok"] is False
+    assert by_p["groq"]["suggested_model"] == "llama-3.1-8b-instant"
+    assert by_p["openrouter"]["ok"] is False
+    assert by_p["openrouter"]["suggested_model"] == "meta-llama/llama-3.3-70b-instruct:free"
+    assert by_p["deepseek"]["ok"] is True
+    # Proven healthy DeepSeek must be promoted ahead of demoted 404 providers!
+    assert report["runtime_order"][0] == "deepseek"
+    assert report["runtime_order"].index("groq") > 0
+    st = val.get_providers_status()
+    st_by_p = {p["provider"]: p for p in st["providers"]}
+    assert st_by_p["groq"]["demoted"] is True
+    assert st_by_p["deepseek"]["demoted"] is False
+
+    # Test FastAPI endpoint POST /api/ai/probe works cleanly
+    cfg = BotConfig(data_dir=tmp_path / "ai_probe_db", auth_enabled=False)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    app.state.gemini_validator.reconfigure(
+        provider_order=["groq", "deepseek"],
+        groq_api_key="gsk_test",
+        groq_model="bad-model",
+        deepseek_api_key="sk-ds-test",
+    )
+    app.state.gemini_validator._injected_http = mock_http
+    with TestClient(app) as client:
+        res = client.post("/api/ai/probe")
+        assert res.status_code == 200
+        assert res.json()["runtime_order"][0] == "deepseek"
+
+
+def test_fase2_limit_gtc_open_orders_cancel_promotion_and_price_alerts(tmp_path):
+    cfg = BotConfig(data_dir=tmp_path / "f2_db", auth_enabled=False, min_order_notional=10.0)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    with TestClient(app) as client:
+        live_px = app.state.engine.market_data.fetch_ticker_price("BTC/USDT")
+        below_px = round(live_px * 0.94, 2)
+
+        # 1. Place resting Limit GTC LONG below market
+        init_cash = client.get("/api/status").json()["cash"]
+        res_gtc = client.post(
+            "/api/positions/open",
+            json={
+                "symbol": "BTC/USDT",
+                "side": "LONG",
+                "size_multiplier": 0.5,
+                "order_mode": "LIMIT_GTC",
+                "limit_price": below_px,
+            },
+        )
+        assert res_gtc.status_code == 200
+        body = res_gtc.json()
+        assert body["resting"] is True
+        assert body["order_status"] == "OPEN"
+        cid = body["client_order_id"]
+
+        # Reserved margin is locked from cash but Equity must NOT report fake drawdown
+        summary_after = body["summary"]
+        assert len(summary_after["open_orders"]) == 1
+        assert summary_after["cash"] < init_cash
+        assert summary_after["equity"] == pytest.approx(init_cash, abs=0.2)
+
+        # Cancel GTC refunds margin cleanly back to cash
+        del_res = client.delete(f"/api/orders/{cid}")
+        assert del_res.status_code == 200
+        assert del_res.json()["summary"]["cash"] == pytest.approx(init_cash, abs=0.2)
+        assert len(client.get("/api/orders").json()["orders"]) == 0
+
+        # Place second GTC and trigger paper WS fill promotion when price dips <= limit_price
+        res_gtc2 = client.post(
+            "/api/positions/open",
+            json={
+                "symbol": "BTC/USDT",
+                "side": "LONG",
+                "size_multiplier": 0.5,
+                "order_mode": "LIMIT_GTC",
+                "limit_price": below_px,
+            },
+        ).json()
+        cid2 = res_gtc2["client_order_id"]
+
+        # Price Alert creation & tick evaluation
+        al_res = client.post(
+            "/api/alerts",
+            json={"symbol": "BTC/USDT", "condition": "BELOW", "target_price": round(below_px * 1.01, 2), "note": "Buy dip alert"},
+        )
+        assert al_res.status_code == 200
+        al_id = al_res.json()["alert"]["id"]
+
+        import asyncio as _asyncio
+
+        async def _trigger_tick() -> None:
+            await app.state.engine._on_ws_price_tick("BTC/USDT", below_px * 0.999, -2.5, 1700000000.0)
+
+        _asyncio.run(_trigger_tick())
+
+        # Both Open Order -> Position promotion AND Price Alert triggered
+        assert len(client.get("/api/orders").json()["orders"]) == 0
+        pos_list = client.get("/api/positions").json()["positions"]
+        assert len(pos_list) == 1
+        assert pos_list[0]["order_type"] == "LIMIT_GTC"
+        assert bool(pos_list[0]["maker_filled"]) is True
+        assert cid2 == pos_list[0]["client_order_id"]
+
+        alerts_now = client.get("/api/alerts").json()["alerts"]
+        trig = next(a for a in alerts_now if a["id"] == al_id)
+        assert int(trig["triggered"]) == 1
+        assert client.delete(f"/api/alerts/{al_id}").status_code == 200
+
+
+def test_fase3_execution_quality_analytics_and_chart_vwap_rsi14(tmp_path):
+    from datetime import datetime, timezone
+    from bot.analytics.evaluator import compute_trade_analytics, export_trades_csv
+
+    cfg = BotConfig(data_dir=tmp_path / "f3_db", auth_enabled=False)
+    app = create_app(config=cfg, offline_mode=True, auth_enabled=False)
+    db = app.state.db
+    now = datetime.now(timezone.utc).isoformat()
+    db.insert_trade(
+        symbol="BTC/USDT",
+        side="LONG",
+        qty=0.1,
+        entry_price=50000.0,
+        exit_price=50500.0,
+        fee=2.0,
+        slippage_cost=0.0,
+        realized_pnl=48.0,
+        realized_pnl_pct=9.6,
+        reason="TAKE_PROFIT",
+        opened_at=now,
+        broker_mode="EXCHANGE_TESTNET",
+        order_type="SMART_MAKER",
+        maker_filled=True,
+        expected_price=50010.0,
+        spread_pct=0.0004,
+    )
+    db.insert_trade(
+        symbol="ETH/USDT",
+        side="SHORT",
+        qty=1.0,
+        entry_price=3000.0,
+        exit_price=2980.0,
+        fee=3.0,
+        slippage_cost=1.5,
+        realized_pnl=15.5,
+        realized_pnl_pct=5.1,
+        reason="TAKE_PROFIT",
+        opened_at=now,
+        broker_mode="PAPER_LOCAL",
+        order_type="MARKET",
+        maker_filled=False,
+        expected_price=3003.0,
+        spread_pct=0.0008,
+    )
+
+    ana = compute_trade_analytics(db)
+    eq = ana["execution_quality"]
+    assert eq["total_trades"] == 2
+    assert eq["maker_count"] == 1
+    assert eq["maker_fill_rate_pct"] == 50.0
+    assert eq["total_fees_usd"] == pytest.approx(5.0, abs=1e-4)
+    assert len(eq["by_order_type"]) == 2
+    assert len(eq["by_broker_mode"]) == 2
+
+    csv_text = export_trades_csv(db.get_trades())
+    assert "order_type" in csv_text and "maker_filled" in csv_text
+
+    with TestClient(app) as client:
+        ov = client.get("/api/analytics/overview").json()
+        assert ov["trade_analytics"]["execution_quality"]["maker_fill_rate_pct"] == 50.0
+
+        mkt = client.get("/api/market?symbol=BTC/USDT&timeframe=15m&limit=120").json()
+        assert len(mkt["vwap"]) > 10
+        assert len(mkt["rsi14"]) > 10
+        assert all(0.0 <= pt["value"] <= 100.0 for pt in mkt["rsi14"])
+
+
+
 
 
 

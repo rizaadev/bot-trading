@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=8.3" />
+  <link rel="stylesheet" href="/static/styles.css?v=8.4" />
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -351,7 +351,15 @@
                   <input id="chkChartBb" type="checkbox" />
                   <span>BB</span>
                 </label>
-                <label class="chart-ind-toggle mono" title="Tampilkan garis Entry/SL/TP posisi aktif di grafik">
+                <label class="chart-ind-toggle mono" title="Tampilkan Session/Rolling VWAP">
+                  <input id="chkChartVwap" type="checkbox" />
+                  <span>VWAP</span>
+                </label>
+                <label class="chart-ind-toggle mono" title="Tampilkan sub-panel indikator RSI (14)">
+                  <input id="chkChartRsi" type="checkbox" />
+                  <span>RSI</span>
+                </label>
+                <label class="chart-ind-toggle mono" title="Tampilkan garis Entry/SL/TP/GTC/Alert di grafik">
                   <input id="chkChartPosLines" type="checkbox" checked />
                   <span>POS</span>
                 </label>
@@ -384,10 +392,11 @@
                   <option value="LONG">BUY / LONG</option>
                   <option value="SHORT">SELL / SHORT (Futures)</option>
                 </select>
-                <select id="manualOrderMode" class="select-input select-xs mono" aria-label="Tipe Order Manual" style="min-width:96px;">
+                <select id="manualOrderMode" class="select-input select-xs mono" aria-label="Tipe Order Manual" style="min-width:108px;">
                   <option value="AUTO" selected>AUTO</option>
                   <option value="MARKET">MARKET</option>
-                  <option value="LIMIT">LIMIT</option>
+                  <option value="LIMIT">LIMIT IOC</option>
+                  <option value="LIMIT_GTC">LIMIT GTC</option>
                 </select>
                 <input id="manualLimitPrice" type="number" step="any" min="0" class="text-input ticket-limit-input mono hidden" placeholder="Limit Price..." aria-label="Harga Limit Manual" />
                 <select id="manualSizeSelect" class="select-input select-xs mono" aria-label="Skala Porsi Risiko">
@@ -407,6 +416,13 @@
               <div class="chart-stage-wrap">
                 <div id="chartCrosshairHud" class="chart-ohlcv-hud mono">O -- · H -- · L -- · C -- · V --</div>
                 <div id="mainChart" class="chart-canvas chart-canvas-lg"></div>
+                <div id="rsiSubChartWrap" class="rsi-subchart-wrap hidden">
+                  <div class="rsi-subchart-bar mono">
+                    <span>RSI (14) OVERBOUGHT 70 / OVERSOLD 30</span>
+                    <strong id="rsiLiveSubVal" class="text-accent">--</strong>
+                  </div>
+                  <div id="rsiChart" class="chart-canvas"></div>
+                </div>
               </div>
               <aside id="miniOrderBookPane" class="ob-side-pane" aria-label="Order Book, Recent Trades &amp; Quant Signal">
                 <div class="ob-head">
@@ -495,6 +511,29 @@
               <div class="t-cell">
                 <span class="t-key mono">SINYAL MODEL ENSEMBLE</span>
                 <strong id="techMlSignal" class="t-val mono">--</strong>
+              </div>
+            </div>
+          </section>
+
+          <!-- Real-Time Price Alerts Bar -->
+          <section id="priceAlertsPane" class="pane-block">
+            <div class="pane-head">
+              <h2 class="pane-title mono">PRICE ALERTS REAL-TIME (PUSH TELEGRAM + CHART LINE)</h2>
+              <span id="activeAlertsBadge" class="stamp stamp-muted">0 AKTIF</span>
+            </div>
+            <div class="pane-body stack-form">
+              <div class="alerts-create-row">
+                <span id="alertTargetSymbolTag" class="stamp stamp-tech">BTC/USDT</span>
+                <select id="alertConditionSelect" class="select-input select-xs mono" aria-label="Kondisi Alert Harga">
+                  <option value="ABOVE">TEMBUS ATAS (&ge;)</option>
+                  <option value="BELOW">TEMBUS BAWAH (&le;)</option>
+                </select>
+                <input id="alertTargetPrice" type="number" step="any" min="0" class="text-input mono" style="max-width:155px;" placeholder="Target harga..." aria-label="Target Harga Alert" />
+                <input id="alertNoteInput" type="text" maxlength="100" class="text-input" placeholder="Catatan singkat (opsional)" aria-label="Catatan Price Alert" />
+                <button id="btnAddPriceAlert" type="button" class="btn btn-accent btn-sm">+ Pasang Alert</button>
+              </div>
+              <div id="priceAlertsList" class="alerts-chip-list mono small">
+                <span class="text-muted">Belum ada price alert aktif. Harga alert juga tampil sebagai garis kuning di grafik.</span>
               </div>
             </div>
           </section>
@@ -590,6 +629,31 @@
                   </thead>
                   <tbody id="positionsBody">
                     <tr><td colspan="8" class="empty-cell">Belum ada posisi terbuka saat ini. Bot akan membuka posisi otomatis saat sinyal ML &amp; AI selaras.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section id="openOrdersPane" class="pane-block" style="margin-top:16px;">
+              <div class="pane-head">
+                <h2 class="pane-title mono">OPEN ORDERS LIMIT GTC MENUNGGU FILL</h2>
+                <span id="openOrdersCount" class="stamp stamp-muted">0 OPEN</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>SIMBOL &amp; ARAH</th>
+                      <th>BROKER</th>
+                      <th class="num">QTY</th>
+                      <th class="num">HARGA LIMIT</th>
+                      <th class="num">MARGIN LOCK</th>
+                      <th>RENCANA SL / TP</th>
+                      <th class="col-sticky-action">TINDAKAN</th>
+                    </tr>
+                  </thead>
+                  <tbody id="openOrdersBody">
+                    <tr><td colspan="7" class="empty-cell">Tidak ada Limit GTC order menggantung saat ini.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -1184,7 +1248,43 @@
 
           <section id="subtab-ana-pnl" class="subtab-panel">
             <div class="section-guide">
-              <strong>Rincian Sumber Profit &amp; Risiko:</strong> Melihat pada kondisi pasar apa, koin mana, dan alasan keluar apa bot menghasilkan keuntungan terbesar.
+              <strong>Kualitas Eksekusi &amp; Rincian Profit:</strong> Mengukur <em>Maker Fill Rate</em>, rata-rata <em>Slippage (bps)</em> per bursa, serta atribusi PnL berdasarkan kondisi pasar, Strategy Crew, dan alasan keluar.
+            </div>
+            <div class="pane-block">
+              <div class="pane-head">
+                <h2 class="pane-title mono">EXECUTION QUALITY SCORECARD (MAKER FILL &amp; SLIPPAGE)</h2>
+                <span id="execQualityBadge" class="stamp stamp-tech">EXECUTION TELEMETRY</span>
+              </div>
+              <div class="pane-body stack-form">
+                <div class="kpi-ribbon">
+                  <div class="kpi-card">
+                    <span class="kpi-label mono">MAKER FILL RATE</span>
+                    <strong id="eqMakerRate" class="kpi-value mono">0.0%</strong>
+                    <span id="eqMakerSub" class="kpi-sub mono">0/0 MAKER</span>
+                  </div>
+                  <div class="kpi-card">
+                    <span class="kpi-label mono">AVG SLIPPAGE (BPS)</span>
+                    <strong id="eqSlipBps" class="kpi-value mono">0.00 bps</strong>
+                    <span id="eqSlipUsd" class="kpi-sub mono">TOTAL $0.00</span>
+                  </div>
+                  <div class="kpi-card">
+                    <span class="kpi-label mono">TOTAL FEE DIBAYAR</span>
+                    <strong id="eqFeesUsd" class="kpi-value mono">$0.00</strong>
+                    <span id="eqSpreadSub" class="kpi-sub mono">AVG SPREAD 0.00%</span>
+                  </div>
+                  <div class="kpi-card">
+                    <span class="kpi-label mono">MODE EKSEKUSI UTAMA</span>
+                    <strong id="eqTopMode" class="kpi-value mono">--</strong>
+                    <span class="kpi-sub mono">PAPER VS TESTNET</span>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead><tr><th>TIPE ORDER / MODE</th><th class="num">TRADES</th><th class="num">MAKER RATE</th><th class="num">SLIPPAGE (BPS)</th><th class="num">TOTAL FEE</th><th class="num">TOTAL PNL</th></tr></thead>
+                    <tbody id="eqOrderTypeBody"><tr><td colspan="6" class="empty-cell">Belum ada data kualitas eksekusi.</td></tr></tbody>
+                  </table>
+                </div>
+              </div>
             </div>
             <div class="pane-block">
               <div class="pane-head"><h2 class="pane-title mono">PERFORMA BERDASARKAN REZIM PASAR</h2></div>
@@ -1414,9 +1514,13 @@
                   <div class="ai-chain-bar">
                     <div class="head-inline" style="justify-content:space-between; width:100%;">
                       <span class="small mono text-muted">STATUS ANTREAN KUOTA PROVIDER SAAT INI</span>
-                      <button id="btnRefreshAiStatus" class="btn btn-secondary btn-sm" type="button">Cek Status Kuota</button>
+                      <div class="head-inline">
+                        <button id="btnProbeAiProviders" class="btn btn-accent btn-sm" type="button" title="Uji langsung semua API key &amp; urutkan provider aktif teratas">Tes &amp; Urutkan Provider Aktif</button>
+                        <button id="btnRefreshAiStatus" class="btn btn-secondary btn-sm" type="button">Cek Status Kuota</button>
+                      </div>
                     </div>
                     <div id="aiProviderChainStamps" class="ai-chain-stamps"></div>
+                    <div id="aiProbeReportBox" class="ai-probe-box hidden mono small"></div>
                   </div>
 
                   <div class="two-col">
@@ -2036,6 +2140,21 @@
                   </div>
                 </div>
               </section>
+
+              <section id="liveReadinessCard" class="pane-block">
+                <div class="pane-head">
+                  <h2 class="pane-title mono">PRE-LIVE READINESS GATE (PAPAN SKOR MENUJU UANG NYATA)</h2>
+                  <span id="readinessScoreBadge" class="stamp stamp-warn">0/6 SYARAT SIAP</span>
+                </div>
+                <div class="pane-body stack-form">
+                  <p class="small text-muted" style="margin:0;">
+                    Checklist objektif sebelum mengaktifkan <code>EXCHANGE_LIVE</code>: memastikan minimal 20 closed trades Testnet profit-positive, User WS aktif, zero reconcile drift, backup SQLite &lt; 36 jam, dan Exchange-Native SL aktif.
+                  </p>
+                  <div id="readinessChecklistGrid" class="readiness-grid mono small">
+                    <div class="empty-box">Memuat checklist kesiapan produksi...</div>
+                  </div>
+                </div>
+              </section>
             </div>
           </form>
 
@@ -2102,10 +2221,40 @@
     </div>
   </div>
 
+  <!-- Modal Edit SL / TP Posisi Aktif -->
+  <div id="editPosModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editPosTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="mono small text-accent">MANAJEMEN RISIKO POSISI LIVE</span>
+      </div>
+      <div class="modal-body stack-form">
+        <h3 id="editPosTitle" class="modal-title">Edit Stop-Loss &amp; Take-Profit</h3>
+        <div id="editPosMeta" class="mono small text-muted">--</div>
+        <div class="two-col">
+          <label>
+            <span>STOP-LOSS (SL) BARU</span>
+            <input id="editPosSlInput" type="number" step="any" min="0" class="text-input mono" />
+          </label>
+          <label>
+            <span>TAKE-PROFIT (TP2) BARU</span>
+            <input id="editPosTpInput" type="number" step="any" min="0" class="text-input mono" />
+          </label>
+        </div>
+        <div class="head-inline">
+          <button id="btnFillBreakEven" class="btn btn-secondary btn-sm mono" type="button">Hitung Harga Impas (BE + Fee)</button>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="editPosCancel" class="btn btn-secondary btn-sm" type="button">Batal</button>
+        <button id="editPosSave" class="btn btn-accent btn-sm" type="button">Simpan &amp; Sync Bursa</button>
+      </div>
+    </div>
+  </div>
+
   <canvas id="sentinelRoamCanvas" class="sentinel-roam-canvas hidden" aria-hidden="true"></canvas>
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-  <script src="/static/sentinel.js?v=8.3"></script>
-  <script src="/static/crew_anim.js?v=8.3"></script>
-  <script src="/static/app.js?v=8.3"></script>
+  <script src="/static/sentinel.js?v=8.4"></script>
+  <script src="/static/crew_anim.js?v=8.4"></script>
+  <script src="/static/app.js?v=8.4"></script>
 </body>
 </html>

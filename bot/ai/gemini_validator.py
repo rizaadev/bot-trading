@@ -174,41 +174,48 @@ def _is_non_retryable_gemini_error(exc: Exception) -> bool:
     )
 
 
+_PERMANENT_AUTH_OR_MODEL_TOKENS = (
+    "401",
+    "403",
+    "404",
+    "model_not_found",
+    "does not exist",
+    "unavailable for free",
+    "api_key_invalid",
+    "invalid_api_key",
+    "authentication_error",
+    "permission_denied",
+    "unauthorized",
+)
+
+_BILLING_OR_QUOTA_EXHAUSTED_TOKENS = (
+    "402",
+    "insufficient_quota",
+    "insufficient balance",
+    "credit balance is too low",
+    "perday",
+    "per_day",
+    "daily limit",
+    "exceeded your current quota",
+)
+
+
+def _is_permanent_or_billing_error(exc: Exception | str) -> bool:
+    """Return True when an AI provider error indicates invalid key, missing model, or empty credits."""
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _PERMANENT_AUTH_OR_MODEL_TOKENS) or any(
+        tok in msg for tok in _BILLING_OR_QUOTA_EXHAUSTED_TOKENS
+    )
+
+
 def _classify_cooldown_seconds(exc: Exception, retry_after: float | None = None) -> float:
     """Choose smart per-key cooldown duration based on quota/auth/transient failure type."""
     if retry_after is not None and retry_after > 0:
         return float(max(30.0, min(retry_after, 3600.0)))
     msg = str(exc).lower()
-    if any(
-        tok in msg
-        for tok in (
-            "401",
-            "403",
-            "404",
-            "model_not_found",
-            "does not exist",
-            "unavailable for free",
-            "api_key_invalid",
-            "invalid_api_key",
-            "authentication_error",
-            "permission_denied",
-            "unauthorized",
-        )
-    ):
+    if any(tok in msg for tok in _PERMANENT_AUTH_OR_MODEL_TOKENS):
         return 1800.0
-    if any(
-        tok in msg
-        for tok in (
-            "402",
-            "insufficient_quota",
-            "insufficient balance",
-            "credit balance is too low",
-            "perday",
-            "per_day",
-            "daily limit",
-            "exceeded your current quota",
-        )
-    ):
+    if any(tok in msg for tok in _BILLING_OR_QUOTA_EXHAUSTED_TOKENS):
         return 900.0
     if any(
         tok in msg
@@ -400,6 +407,7 @@ class GeminiTradeValidator:
         self._slot_last_error: dict[tuple[str, int], str] = {}
         self._slot_success_count: dict[tuple[str, int], int] = {}
         self._slot_failover_count: dict[tuple[str, int], int] = {}
+        self._demoted_providers: dict[str, str] = {}
         self._rr_cursor: int = 0
         self.last_active_provider: str = ""
         self.last_active_model: str = ""
@@ -443,12 +451,28 @@ class GeminiTradeValidator:
         }
         return mapping.get(provider, self.model_name)
 
+    def _ordered_providers(self) -> list[str]:
+        """Order providers so proven-healthy ones lead and permanent-404/billing ones trail."""
+        with self._lock:
+            base = list(self.provider_order)
+            healthy = [p for p in base if p not in self._demoted_providers]
+            demoted = [p for p in base if p in self._demoted_providers]
+            if (
+                self.routing_strategy == "failover"
+                and self.last_active_provider
+                and self.last_active_provider in healthy
+            ):
+                healthy = [self.last_active_provider] + [
+                    p for p in healthy if p != self.last_active_provider
+                ]
+            return healthy + demoted
+
     def _configured_slots(self) -> list[tuple[str, int, str]]:
         """Return ordered list of (provider, key_idx, api_key) slots ready for routing."""
         if self._injected_client is not None:
             return [("gemini", 0, self.api_key or "injected")]
         slots: list[tuple[str, int, str]] = []
-        for provider in self.provider_order:
+        for provider in self._ordered_providers():
             for idx, key in enumerate(self._provider_keys(provider)):
                 slots.append((provider, idx, key))
         return slots
@@ -540,16 +564,22 @@ class GeminiTradeValidator:
             if model_name is not None and model_name.strip() != self.model_name:
                 self.model_name = model_name.strip() or "gemini-4-hydrogen"
                 self._cache.clear()
+                self._demoted_providers.pop("gemini", None)
             if deepseek_model is not None and deepseek_model.strip():
                 self.deepseek_model = deepseek_model.strip()
+                self._demoted_providers.pop("deepseek", None)
             if anthropic_model is not None and anthropic_model.strip():
                 self.anthropic_model = anthropic_model.strip()
+                self._demoted_providers.pop("anthropic", None)
             if groq_model is not None and groq_model.strip():
                 self.groq_model = groq_model.strip()
+                self._demoted_providers.pop("groq", None)
             if openrouter_model is not None and openrouter_model.strip():
                 self.openrouter_model = openrouter_model.strip()
+                self._demoted_providers.pop("openrouter", None)
             if openai_model is not None and openai_model.strip():
                 self.openai_model = openai_model.strip()
+                self._demoted_providers.pop("openai", None)
             if openai_base_url is not None and openai_base_url.strip():
                 self.openai_base_url = _sanitize_openai_base_url(openai_base_url)
 
@@ -570,6 +600,7 @@ class GeminiTradeValidator:
                 self._cache.clear()
                 self._slot_cooldown_until.clear()
                 self._slot_last_error.clear()
+                self._demoted_providers.clear()
 
     def _get_gemini_client(self, api_key: str) -> Any:
         with self._lock:
@@ -821,6 +852,7 @@ class GeminiTradeValidator:
                     ),
                     "",
                 )
+                demoted = prov in self._demoted_providers
                 status = (
                     "READY"
                     if ready_keys == slot_count
@@ -835,6 +867,8 @@ class GeminiTradeValidator:
                         "key_count": slot_count,
                         "model": self._provider_model(prov),
                         "status": status,
+                        "demoted": demoted,
+                        "demote_reason": self._demoted_providers.get(prov, ""),
                         "cooldown_remaining_sec": int(round(min(rem_list) if rem_list else 0.0)),
                         "success_count": succ,
                         "failover_count": fails,
@@ -845,11 +879,145 @@ class GeminiTradeValidator:
             return {
                 "routing_strategy": self.routing_strategy,
                 "provider_order": list(self.provider_order),
+                "runtime_order": self._ordered_providers(),
                 "active_display": self.active_display_model,
                 "last_active_provider": self.last_active_provider,
                 "last_active_model": self.last_active_model,
                 "providers": providers_info,
             }
+
+    def _invoke_provider_slot(
+        self, provider: str, slot_key: str, prompt: str, symbol: str
+    ) -> tuple[TradeValidationResult, str]:
+        if provider == "gemini":
+            return self._call_gemini_slot(slot_key, prompt, symbol)
+        if provider == "anthropic":
+            return self._call_anthropic_slot(slot_key, prompt)
+        return self._call_openai_compatible_slot(provider, slot_key, prompt)
+
+    def _suggest_replacement_model(self, provider: str, api_key: str) -> str:
+        """Query provider /models catalog to recommend an active chat/free model on 404."""
+        if provider not in ("groq", "openrouter") or not api_key:
+            return ""
+        base_url = PROVIDER_BASE_URLS.get(provider, "")
+        if not base_url:
+            return ""
+        try:
+            http = self._get_http_client()
+            resp = http.get(
+                f"{base_url.rstrip('/')}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=5.0,
+            )
+            if resp.status_code >= 400:
+                return ""
+            items = resp.json().get("data") or []
+            ids = [str(item.get("id") or "") for item in items if isinstance(item, dict) and item.get("id")]
+            if provider == "openrouter":
+                free_ids = [mid for mid in ids if mid.endswith(":free")]
+                preferred = (
+                    "meta-llama/llama-3.3-70b-instruct:free",
+                    "google/gemma-3-27b-it:free",
+                    "mistralai/mistral-small-3.1-24b-instruct:free",
+                    "qwen/qwen3-next-80b-a3b-instruct:free",
+                )
+                for p in preferred:
+                    if p in free_ids:
+                        return p
+                return free_ids[0] if free_ids else ""
+            if provider == "groq":
+                preferred_groq = (
+                    "llama-3.3-70b-versatile",
+                    "llama-3.1-8b-instant",
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                )
+                for p in preferred_groq:
+                    if p in ids:
+                        return p
+                chat_ids = [
+                    mid
+                    for mid in ids
+                    if not any(x in mid.lower() for x in ("whisper", "guard", "tts", "orpheus"))
+                ]
+                return chat_ids[0] if chat_ids else ""
+        except Exception:  # noqa: BLE001
+            return ""
+        return ""
+
+    def probe_configured_providers(self) -> dict[str, Any]:
+        """Probe every configured AI provider non-destructively and re-rank healthy providers first."""
+        probe_prompt = (
+            "Health probe only. Kembalikan JSON valid sesuai skema dengan "
+            'decision="APPROVE", sentiment_score=0.0, confidence=0.5, '
+            'size_multiplier=1.0, market_regime="RANGING", '
+            'key_catalysts=["Probe"], reasoning="Probe koneksi sukses."'
+        )
+        results: list[dict[str, Any]] = []
+        healthy_providers: list[str] = []
+
+        with self._lock:
+            self._demoted_providers.clear()
+
+        for provider in list(self.provider_order):
+            keys = self._provider_keys(provider)
+            if not keys and not (provider == "gemini" and self._injected_client is not None):
+                continue
+            slot_key = keys[0] if keys else (self.api_key or "injected")
+            t0 = time.monotonic()
+            try:
+                _, used_model = self._invoke_provider_slot(provider, slot_key, probe_prompt, "BTC/USDT")
+                latency_ms = int(round((time.monotonic() - t0) * 1000))
+                with self._lock:
+                    for idx in range(max(1, len(keys))):
+                        self._slot_cooldown_until.pop((provider, idx), None)
+                        self._slot_last_error.pop((provider, idx), None)
+                    self._demoted_providers.pop(provider, None)
+                    if not healthy_providers:
+                        self.last_active_provider = provider
+                        self.last_active_model = used_model
+                healthy_providers.append(provider)
+                results.append(
+                    {
+                        "provider": provider,
+                        "ok": True,
+                        "model": used_model,
+                        "latency_ms": latency_ms,
+                        "suggested_model": "",
+                        "error": "",
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                latency_ms = int(round((time.monotonic() - t0) * 1000))
+                safe_err = redact_secrets(str(exc))[:200]
+                cd_sec = _classify_cooldown_seconds(exc, getattr(exc, "retry_after", None))
+                suggested = ""
+                if any(tok in safe_err.lower() for tok in ("404", "model_not_found", "does not exist", "unavailable for free")):
+                    suggested = self._suggest_replacement_model(provider, slot_key)
+                with self._lock:
+                    self._slot_cooldown_until[(provider, 0)] = time.time() + cd_sec
+                    self._slot_last_error[(provider, 0)] = safe_err
+                    if _is_permanent_or_billing_error(exc):
+                        self._demoted_providers[provider] = safe_err
+                results.append(
+                    {
+                        "provider": provider,
+                        "ok": False,
+                        "model": self._provider_model(provider),
+                        "latency_ms": latency_ms,
+                        "suggested_model": suggested,
+                        "error": safe_err,
+                    }
+                )
+
+        if healthy_providers:
+            with self._lock:
+                self.provider_order = self._normalize_order(healthy_providers + self.provider_order)
+
+        return {
+            "results": results,
+            "runtime_order": self._ordered_providers(),
+            "providers_status": self.get_providers_status(),
+        }
 
     def validate_signal(
         self,
@@ -937,12 +1105,7 @@ class GeminiTradeValidator:
         for provider, key_idx, slot_key in candidate_slots:
             tried_providers.append(provider)
             try:
-                if provider == "gemini":
-                    parsed, used_model = self._call_gemini_slot(slot_key, prompt, symbol)
-                elif provider == "anthropic":
-                    parsed, used_model = self._call_anthropic_slot(slot_key, prompt)
-                else:
-                    parsed, used_model = self._call_openai_compatible_slot(provider, slot_key, prompt)
+                parsed, used_model = self._invoke_provider_slot(provider, slot_key, prompt, symbol)
 
                 live_source, _ = PROVIDER_SOURCE_MAP.get(provider, ("GEMINI_LIVE", "GEMINI_CACHED"))
                 env = ValidationEnvelope(
@@ -954,6 +1117,7 @@ class GeminiTradeValidator:
                 with self._lock:
                     self._slot_cooldown_until.pop((provider, key_idx), None)
                     self._slot_last_error.pop((provider, key_idx), None)
+                    self._demoted_providers.pop(provider, None)
                     self._slot_success_count[(provider, key_idx)] = (
                         self._slot_success_count.get((provider, key_idx), 0) + 1
                     )
@@ -980,6 +1144,8 @@ class GeminiTradeValidator:
                     self._slot_failover_count[(provider, key_idx)] = (
                         self._slot_failover_count.get((provider, key_idx), 0) + 1
                     )
+                    if _is_permanent_or_billing_error(exc):
+                        self._demoted_providers[provider] = safe_err
                 logger.warning(
                     "AI provider %s[key#%d] gagal untuk %s (cooldown %.0fs), mencoba cadangan berikutnya: %s",
                     provider,

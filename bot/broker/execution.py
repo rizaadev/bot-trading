@@ -1027,7 +1027,7 @@ class ExecutionBroker:
             client_order_id=client_oid,
             sl_order_id=sl_order_id,
             tp_order_id=tp_order_id,
-            order_type=self.order_type,
+            order_type="LIMIT" if (limit_price is not None and limit_price > 0) else eff_ot,
             spread_pct=pre.spread_pct,
             ob_imbalance=float(order.get("_ob_imbalance", pre.ob_imbalance)),
             maker_filled=bool(order.get("_maker_filled", False)),
@@ -1225,6 +1225,159 @@ class ExecutionBroker:
             sl_order_id=sl_order_id,
             tp_order_id=tp_order_id,
         )
+
+    def place_limit_gtc_order(
+        self,
+        pos_side: Literal["LONG", "SHORT"],
+        symbol: str,
+        qty: float,
+        limit_price: float,
+        current_total_exposure_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        """Submit a resting Limit GTC order on PAPER_LOCAL or verified Testnet/Live."""
+        clean_pos_side = "SHORT" if str(pos_side).upper() == "SHORT" else "LONG"
+        order_side: Literal["BUY", "SELL"] = "SELL" if clean_pos_side == "SHORT" else "BUY"
+        client_oid = self._new_client_order_id(symbol, order_side)
+
+        if self.mode == "PAPER_LOCAL":
+            return {
+                "broker_mode": "PAPER_LOCAL",
+                "exchange": "local_paper",
+                "symbol": symbol,
+                "side": order_side,
+                "qty": float(qty),
+                "limit_price": float(limit_price),
+                "client_order_id": client_oid,
+                "exchange_order_id": "",
+                "status": "OPEN",
+                "filled_qty": 0.0,
+                "fill_price": float(limit_price),
+                "fee": 0.0,
+                "spread_pct": 0.0,
+            }
+
+        pre = self.preflight_buy_check(
+            symbol=symbol,
+            qty=qty,
+            market_price=float(limit_price),
+            current_total_exposure_usd=current_total_exposure_usd,
+        )
+        if not pre.ok:
+            raise RuntimeError(f"Pre-trade Limit GTC check ditolak ({symbol} {clean_pos_side}): {pre.reason}")
+
+        client = self._get_exchange_client()
+        ex_symbol = self._exchange_symbol(client, symbol)
+        self._ensure_futures_margin_and_leverage(client, ex_symbol)
+        fmt_px = self._format_price(client, ex_symbol, float(limit_price))
+        params = {**self._client_order_params(client_oid), "timeInForce": "GTC"}
+
+        try:
+            order = client.create_order(ex_symbol, "limit", order_side.lower(), pre.precise_qty, fmt_px, params)
+        except (ccxt.NetworkError, ccxt.RequestTimeout, TimeoutError) as exc:
+            recovered = self._recover_order_by_client_id(client, ex_symbol, client_oid)
+            if recovered is None:
+                raise exc
+            order = recovered
+
+        status_raw = str(order.get("status") or "open").lower()
+        filled_qty = float(order.get("filled") or 0.0)
+        avg_px = float(order.get("average") or order.get("price") or fmt_px)
+        fee_info = order.get("fee") or {}
+        fee_cost = float(fee_info.get("cost") or 0.0)
+        is_filled = status_raw in ("closed", "filled") and filled_qty > 0
+        return {
+            "broker_mode": self.mode,
+            "exchange": self.active_exchange_name,
+            "symbol": symbol,
+            "side": order_side,
+            "qty": pre.precise_qty,
+            "limit_price": fmt_px,
+            "client_order_id": client_oid,
+            "exchange_order_id": str(order.get("id") or ""),
+            "status": "FILLED" if is_filled else "OPEN",
+            "filled_qty": filled_qty,
+            "fill_price": avg_px,
+            "fee": fee_cost,
+            "spread_pct": pre.spread_pct,
+        }
+
+    def fetch_order_status(
+        self, symbol: str, exchange_order_id: str = "", client_order_id: str = ""
+    ) -> dict[str, Any] | None:
+        """Query single resting order state safely from exchange for GTC reconciliation."""
+        if self.mode == "PAPER_LOCAL":
+            return None
+        try:
+            client = self._get_exchange_client()
+            ex_symbol = self._exchange_symbol(client, symbol)
+            order: dict[str, Any] | None = None
+            if exchange_order_id and hasattr(client, "fetch_order"):
+                try:
+                    order = client.fetch_order(exchange_order_id, ex_symbol)
+                except Exception:  # noqa: BLE001
+                    order = None
+            if order is None and client_order_id:
+                order = self._recover_order_by_client_id(client, ex_symbol, client_order_id)
+            if not isinstance(order, dict):
+                return None
+            raw_status = str(order.get("status") or "open").lower()
+            filled_qty = float(order.get("filled") or 0.0)
+            avg_px = float(order.get("average") or order.get("price") or 0.0)
+            norm = (
+                "FILLED"
+                if raw_status in ("closed", "filled") and filled_qty > 0
+                else "CANCELED"
+                if raw_status in ("canceled", "cancelled", "rejected", "expired")
+                else "OPEN"
+            )
+            fee_info = order.get("fee") or {}
+            return {
+                "status": norm,
+                "exchange_order_id": str(order.get("id") or exchange_order_id or ""),
+                "filled_qty": filled_qty,
+                "avg_price": avg_px,
+                "fee": float(fee_info.get("cost") or 0.0),
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("fetch_order_status failed for %s (%s): %s", symbol, exchange_order_id or client_order_id, exc)
+            return None
+
+    def cancel_exchange_order(
+        self, symbol: str, exchange_order_id: str = "", client_order_id: str = ""
+    ) -> dict[str, Any]:
+        """Cancel a resting Limit GTC order on exchange, checking whether it already filled first."""
+        if self.mode == "PAPER_LOCAL":
+            return {"canceled": True, "already_filled": False, "filled_qty": 0.0, "avg_price": 0.0}
+
+        client = self._get_exchange_client()
+        ex_symbol = self._exchange_symbol(client, symbol)
+        try:
+            oid = exchange_order_id or client_order_id
+            params: dict[str, Any] = {}
+            if not exchange_order_id and client_order_id:
+                params = (
+                    {"orderLinkId": client_order_id}
+                    if self.active_exchange_name == "bybit"
+                    else {"origClientOrderId": client_order_id}
+                )
+            if hasattr(client, "cancel_order") and oid:
+                if params:
+                    client.cancel_order(oid, ex_symbol, params)
+                else:
+                    client.cancel_order(oid, ex_symbol)
+            return {"canceled": True, "already_filled": False, "filled_qty": 0.0, "avg_price": 0.0}
+        except Exception as exc:  # noqa: BLE001
+            st = self.fetch_order_status(symbol, exchange_order_id, client_order_id)
+            if st and st.get("status") == "FILLED":
+                return {
+                    "canceled": False,
+                    "already_filled": True,
+                    "filled_qty": float(st.get("filled_qty") or 0.0),
+                    "avg_price": float(st.get("avg_price") or 0.0),
+                }
+            if st and st.get("status") == "CANCELED":
+                return {"canceled": True, "already_filled": False, "filled_qty": 0.0, "avg_price": 0.0}
+            raise RuntimeError(f"Gagal membatalkan order GTC {symbol}: {exc}") from exc
 
     def place_protective_orders(
         self,

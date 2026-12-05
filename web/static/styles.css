@@ -3277,3 +3277,117 @@ html, body {
   .funnel-grid, .pipeline-strip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .crew-cards-grid, .milestone-track-row { grid-template-columns: 1fr; }
 }
+
+/* ==================== v8.4 PRO EXECUTION TERMINAL COMPONENTS ==================== */
+
+.rsi-subchart-wrap {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-pane);
+}
+
+.rsi-subchart-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  font-size: 10px;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.alerts-create-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.alerts-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.alert-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-void);
+}
+
+.alert-chip.is-triggered {
+  border-color: var(--accent);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.alert-chip-del {
+  background: transparent;
+  border: none;
+  color: var(--ink-muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.alert-chip-del:hover {
+  color: var(--neg);
+}
+
+.ai-probe-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-top: 4px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-ctrl);
+  background: var(--bg-pane);
+}
+
+.ai-probe-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--border-hairline);
+}
+
+.ai-probe-row:last-child {
+  border-bottom: none;
+}
+
+.readiness-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.readiness-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-void);
+}
+
+.readiness-item.is-pass {
+  border-color: rgba(22, 199, 132, 0.35);
+}
+
+.readiness-item.is-fail {
+  border-color: rgba(245, 158, 11, 0.32);
+}
+
+@media (max-width: 740px) {
+  .readiness-grid { grid-template-columns: 1fr; }
+}

@@ -485,31 +485,67 @@ class PaperTradingEngine:
                 "usdt_free": event.usdt_free,
             },
         )
-        if event.event_type == "ORDER_UPDATE" and event.status == "FILLED" and event.symbol:
+        if event.event_type == "ORDER_UPDATE" and event.symbol:
             async with self._cycle_lock:
-                fresh_pos = self.db.get_position(event.symbol)
-                if fresh_pos is None:
-                    return
-                pos_side_hint = str(fresh_pos.get("side", "LONG")).upper()
-                is_closing_fill = (pos_side_hint == "LONG" and event.side == "SELL") or (
-                    pos_side_hint == "SHORT" and event.side == "BUY"
-                )
-                if is_closing_fill and event.avg_price > 0 and event.filled_qty >= float(fresh_pos["qty"]) * 0.98:
-                    reason = (
-                        "STOP_LOSS_EXCHANGE_WS"
-                        if "STOP" in str(event.order_type or "").upper()
-                        else "EXCHANGE_USER_WS_FILL"
+                # 1. Check resting Limit GTC open orders before checking active positions
+                matched_open = None
+                if event.order_id:
+                    matched_open = self.db.get_open_order_by_exchange_id(event.order_id)
+                if matched_open is None and event.client_order_id:
+                    matched_open = self.db.get_open_order_by_client_id(event.client_order_id)
+
+                if matched_open is not None and str(matched_open.get("status", "")).upper() == "OPEN":
+                    if event.status == "FILLED":
+                        fill_px = float(event.avg_price or matched_open["limit_price"])
+                        fill_qty = float(event.filled_qty or matched_open["qty"])
+                        fill_fee = float(event.fee) if event.fee and event.fee > 0 else None
+                        promoted = await asyncio.to_thread(
+                            self.promote_filled_open_order_sync,
+                            matched_open,
+                            fill_px,
+                            fill_qty,
+                            fill_fee,
+                            event.order_id,
+                        )
+                        if promoted is not None:
+                            await self._broadcast("open_order_filled", promoted)
+                            await self._broadcast("position_opened", promoted)
+                        return
+                    if event.status in ("CANCELED", "REJECTED", "EXPIRED"):
+                        canceled = await asyncio.to_thread(
+                            self._finalize_canceled_open_order_sync,
+                            matched_open,
+                            event.status,
+                        )
+                        if canceled is not None:
+                            await self._broadcast("open_order_canceled", canceled)
+                        return
+
+                # 2. Check active position closing fills (SL / TP / manual exchange close)
+                if event.status == "FILLED":
+                    fresh_pos = self.db.get_position(event.symbol)
+                    if fresh_pos is None:
+                        return
+                    pos_side_hint = str(fresh_pos.get("side", "LONG")).upper()
+                    is_closing_fill = (pos_side_hint == "LONG" and event.side == "SELL") or (
+                        pos_side_hint == "SHORT" and event.side == "BUY"
                     )
-                    trade_info = await asyncio.to_thread(
-                        self._close_position_sync,
-                        fresh_pos,
-                        float(event.avg_price),
-                        reason,
-                        None,
-                        True,
-                        event.order_id,
-                    )
-                    await self._broadcast("position_closed", {"symbol": event.symbol, "trade": trade_info})
+                    if is_closing_fill and event.avg_price > 0 and event.filled_qty >= float(fresh_pos["qty"]) * 0.98:
+                        reason = (
+                            "STOP_LOSS_EXCHANGE_WS"
+                            if "STOP" in str(event.order_type or "").upper()
+                            else "EXCHANGE_USER_WS_FILL"
+                        )
+                        trade_info = await asyncio.to_thread(
+                            self._close_position_sync,
+                            fresh_pos,
+                            float(event.avg_price),
+                            reason,
+                            None,
+                            True,
+                            event.order_id,
+                        )
+                        await self._broadcast("position_closed", {"symbol": event.symbol, "trade": trade_info})
 
     async def _on_ws_orderbook(self, symbol: str, ob_snap: dict[str, Any]) -> None:
         self.latest_orderbooks[symbol] = ob_snap
@@ -539,9 +575,40 @@ class PaperTradingEngine:
             },
         )
 
-        # Sub-second SL / TP watch on open positions without blocking ticks
+        # Lightweight price alert evaluation (never delayed by cycle lock)
+        await self._evaluate_ws_price_alerts(symbol, price)
+
+        # Sub-second SL / TP watch and Paper Limit GTC fill watch without blocking ticks
         if self._cycle_lock.locked():
             return
+
+        paper_gtc_orders = [
+            o
+            for o in self.db.get_open_orders(status="OPEN", symbol=symbol)
+            if str(o.get("broker_mode") or "PAPER_LOCAL") == "PAPER_LOCAL"
+        ]
+        for ord_row in paper_gtc_orders:
+            ord_side = str(ord_row.get("side", "LONG")).upper()
+            lim_px = float(ord_row.get("limit_price") or 0.0)
+            if lim_px <= 0:
+                continue
+            gtc_hit = (price >= lim_px) if ord_side == "SHORT" else (price <= lim_px)
+            if gtc_hit:
+                async with self._cycle_lock:
+                    fresh_ord = self.db.get_open_order_by_client_id(str(ord_row["client_order_id"]))
+                    if fresh_ord and str(fresh_ord.get("status", "")).upper() == "OPEN":
+                        promoted = await asyncio.to_thread(
+                            self.promote_filled_open_order_sync,
+                            fresh_ord,
+                            lim_px,
+                            float(fresh_ord["qty"]),
+                            None,
+                            "",
+                        )
+                        if promoted is not None:
+                            await self._broadcast("open_order_filled", promoted)
+                            await self._broadcast("position_opened", promoted)
+
         pos = self.db.get_position(symbol)
         if pos is None:
             return
@@ -691,7 +758,31 @@ class PaperTradingEngine:
                             margin_used=float(p.get("margin_used", 0.0) or 0.0),
                             liquidation_price=float(p.get("liquidation_price", 0.0) or 0.0),
                             strategy_id=str(p.get("strategy_id") or "TREND_RIDER"),
+                            **self._pos_exec_meta(p),
                         )
+
+        # Reconcile any resting Limit GTC orders on exchange (REST fallback for missed User WS events)
+        if self.broker.mode != "PAPER_LOCAL":
+            for open_ord in self.db.get_open_orders(status="OPEN"):
+                if str(open_ord.get("broker_mode") or "") != self.broker.mode:
+                    continue
+                st = self.broker.fetch_order_status(
+                    str(open_ord["symbol"]),
+                    exchange_order_id=str(open_ord.get("exchange_order_id") or ""),
+                    client_order_id=str(open_ord["client_order_id"]),
+                )
+                if st is None:
+                    continue
+                if st["status"] == "FILLED":
+                    self.promote_filled_open_order_sync(
+                        open_ord,
+                        fill_price=float(st.get("avg_price") or open_ord["limit_price"]),
+                        filled_qty=float(st.get("filled_qty") or open_ord["qty"]),
+                        fill_fee=float(st["fee"]) if float(st.get("fee") or 0.0) > 0 else None,
+                        exchange_order_id=str(st.get("exchange_order_id") or ""),
+                    )
+                elif st["status"] == "CANCELED":
+                    self._finalize_canceled_open_order_sync(open_ord, "CANCELED")
 
         rep_dict = report.to_dict()
         self.last_reconciliation = rep_dict
@@ -713,6 +804,83 @@ class PaperTradingEngine:
         self.last_backup = res
         return res
 
+    def get_live_readiness_report(self) -> dict[str, Any]:
+        """Objective 6-point pre-live production readiness gate from Testnet soak-testing & ops health."""
+        trades = self.db.get_trades(limit=500)
+        testnet_trades = [t for t in trades if str(t.get("broker_mode") or "") == "EXCHANGE_TESTNET"]
+        tn_count = len(testnet_trades)
+        tn_wins = sum(float(t.get("realized_pnl") or 0.0) for t in testnet_trades if float(t.get("realized_pnl") or 0.0) > 0)
+        tn_losses = abs(sum(float(t.get("realized_pnl") or 0.0) for t in testnet_trades if float(t.get("realized_pnl") or 0.0) <= 0))
+        tn_pf = (tn_wins / tn_losses) if tn_losses > 0 else (tn_wins if tn_wins > 0 else 0.0)
+
+        uws = self.user_ws_stream.status_dict()
+        uws_ok = bool(uws.get("connected"))
+        recon_ok = bool(self.last_reconciliation and self.last_reconciliation.get("synced"))
+
+        # Check both Python .db and cron-gzipped .db.gz backups
+        backup_files = (
+            list(self.config.backups_dir.glob("trading_bot_*.db*"))
+            if self.config.backups_dir.exists()
+            else []
+        )
+        latest_backup_age_h: float | None = None
+        if backup_files:
+            newest_mtime = max(f.stat().st_mtime for f in backup_files)
+            latest_backup_age_h = max(0.0, (time.time() - newest_mtime) / 3600.0)
+        elif self.last_backup:
+            latest_backup_age_h = 0.0
+        backup_ok = latest_backup_age_h is not None and latest_backup_age_h <= 36.0
+        sl_ok = bool(self.broker.enable_exchange_native_sl_tp)
+
+        checks = [
+            {
+                "id": "testnet_trades",
+                "label": "Closed Testnet Trades (>= 20)",
+                "passed": tn_count >= 20,
+                "value": f"{tn_count}/20 trades",
+            },
+            {
+                "id": "testnet_pf",
+                "label": "Testnet Profit Factor (>= 1.0, min 5 trades)",
+                "passed": tn_count >= 5 and tn_pf >= 1.0,
+                "value": f"PF {tn_pf:.2f}" if tn_count > 0 else "Belum ada trade",
+            },
+            {
+                "id": "user_ws",
+                "label": "Private User Data WS Connected",
+                "passed": uws_ok,
+                "value": "CONNECTED" if uws_ok else str(uws.get("status") or "OFF"),
+            },
+            {
+                "id": "reconcile_clean",
+                "label": "Zero Exchange Reconcile Drift",
+                "passed": recon_ok,
+                "value": "SYNCED" if recon_ok else ("DRIFT" if self.last_reconciliation else "Belum dicek"),
+            },
+            {
+                "id": "daily_backup",
+                "label": "Daily SQLite Backup (< 36h)",
+                "passed": backup_ok,
+                "value": f"{latest_backup_age_h:.1f}j lalu" if latest_backup_age_h is not None else "Belum ada",
+            },
+            {
+                "id": "native_sl",
+                "label": "Exchange-Native Stop-Loss Armed",
+                "passed": sl_ok,
+                "value": "ARMED" if sl_ok else "DISABLED",
+            },
+        ]
+        passed_count = sum(1 for c in checks if c["passed"])
+        return {
+            "passed_count": passed_count,
+            "total_count": len(checks),
+            "score_pct": round((passed_count / len(checks)) * 100.0, 1),
+            "ready_for_live": passed_count == len(checks),
+            "testnet_closed_trades": tn_count,
+            "testnet_profit_factor": round(tn_pf, 3),
+            "checks": checks,
+        }
+
     def get_ops_health(self) -> dict[str, Any]:
         """Return detailed production operational health & telemetry."""
         now = time.time()
@@ -725,6 +893,7 @@ class PaperTradingEngine:
         return {
             "status": "ok",
             "version": "7.3",
+            "terminal_version": "8.4",
             "uptime_sec": int(now - self.started_at),
             "heartbeat_age_sec": round(now - self.last_heartbeat_at, 1),
             "last_cycle_at": self.last_cycle_at,
@@ -761,6 +930,7 @@ class PaperTradingEngine:
                     round(now - self.last_watchdog_check_at, 1) if self.last_watchdog_check_at > 0 else None
                 ),
             },
+            "readiness": self.get_live_readiness_report(),
             "last_error": self.last_error,
         }
 
@@ -1126,6 +1296,7 @@ class PaperTradingEngine:
                         margin_used=pos_margin,
                         liquidation_price=pos_liq,
                         strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
+                        **self._pos_exec_meta(pos),
                     )
 
         # Step 2: Drift Evaluation, Auto-Retraining, Ensemble + Bayesian Fusion, Vetting, EV/Kelly, Gemini & Execution
@@ -1635,6 +1806,10 @@ class PaperTradingEngine:
                         margin_used=actual_margin,
                         liquidation_price=plan.liquidation_price,
                         strategy_id=crew_sel.strategy_id,
+                        order_type=fill.order_type,
+                        maker_filled=fill.maker_filled,
+                        expected_price=live_price,
+                        spread_pct=fill.spread_pct,
                     )
                     self.notifier.notify_entry(
                         symbol=f"{sym} ({entry_pos_side} {lev}x)" if (entry_pos_side == "SHORT" or lev > 1) else sym,
@@ -1733,7 +1908,10 @@ class PaperTradingEngine:
             )
             for p in positions_after
         )
-        equity = state["cash"] + positions_value
+        open_orders = self.db.get_open_orders(status="OPEN")
+        price_alerts = self.db.get_price_alerts(active_only=False, limit=60)
+        reserved_open = sum(float(o.get("margin_reserved") or 0.0) for o in open_orders)
+        equity = state["cash"] + reserved_open + positions_value
         peak_equity = max(state["peak_equity"], equity)
         dd_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
         self.db.update_account_state(peak_equity=peak_equity)
@@ -1937,12 +2115,12 @@ class PaperTradingEngine:
         sym = sym_spec.symbol
         req_side = "SHORT" if str(side).upper() == "SHORT" else "LONG"
         clean_omode = str(order_mode or "AUTO").upper()
-        if clean_omode not in ("AUTO", "MARKET", "LIMIT"):
+        if clean_omode not in ("AUTO", "MARKET", "LIMIT", "LIMIT_GTC"):
             clean_omode = "AUTO"
         eff_limit: float | None = None
-        if clean_omode == "LIMIT":
+        if clean_omode in ("LIMIT", "LIMIT_GTC"):
             if limit_price is None or float(limit_price) <= 0:
-                raise ValueError("Harga Limit wajib diisi > 0 untuk mode LIMIT.")
+                raise ValueError(f"Harga Limit wajib diisi > 0 untuk mode {clean_omode}.")
             eff_limit = float(limit_price)
 
         if req_side == "SHORT" and not (self.config.market_type == "futures" and self.config.enable_short_selling):
@@ -1950,6 +2128,10 @@ class PaperTradingEngine:
 
         if self.db.get_position(sym) is not None and not dry_run:
             raise ValueError(f"Sudah ada posisi aktif pada {sym}. Tutup dulu sebelum membuka posisi baru.")
+        if clean_omode == "LIMIT_GTC" and not dry_run:
+            existing_open = self.db.get_open_orders(status="OPEN", symbol=sym)
+            if existing_open:
+                raise ValueError(f"Sudah ada Limit GTC order aktif pada {sym}. Batalkan dulu jika ingin ganti harga.")
 
         tf = self.config.timeframe
         df = self._last_ohlcv_cache.get(sym)
@@ -2001,6 +2183,7 @@ class PaperTradingEngine:
         effective_broker_mode = "PAPER_LOCAL" if sym_spec.provider != "ccxt" else self.broker.mode
         preview = {
             "dry_run": bool(dry_run),
+            "resting": clean_omode == "LIMIT_GTC",
             "symbol": sym,
             "asset_class": sym_spec.asset_class,
             "badge": sym_spec.badge,
@@ -2024,6 +2207,93 @@ class PaperTradingEngine:
         }
         if dry_run:
             return preview
+
+        note_clean = note.strip() or f"Manual {req_side} Ticket"
+        if clean_omode == "LIMIT_GTC" and eff_limit is not None:
+            lev = max(1, int(plan.leverage or 1))
+            if sym_spec.provider != "ccxt":
+                ord_res = {
+                    "broker_mode": "PAPER_LOCAL",
+                    "symbol": sym,
+                    "qty": plan.qty,
+                    "limit_price": eff_limit,
+                    "client_order_id": f"PAPER_{int(time.time() * 1000)}_{sym.replace('/', '')[:6]}",
+                    "exchange_order_id": "",
+                    "status": "OPEN",
+                    "filled_qty": 0.0,
+                    "fill_price": eff_limit,
+                    "fee": 0.0,
+                }
+            else:
+                ord_res = self.broker.place_limit_gtc_order(
+                    pos_side=req_side,
+                    symbol=sym,
+                    qty=plan.qty,
+                    limit_price=eff_limit,
+                    current_total_exposure_usd=sum(
+                        p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"]) * self._position_fx_rate(p)
+                        for p in current_positions
+                    ),
+                )
+            ord_qty = float(ord_res.get("qty") or plan.qty)
+            ord_px = float(ord_res.get("limit_price") or eff_limit)
+            margin_reserved = (ord_qty * ord_px * fx_rate) / lev
+            if state["cash"] < margin_reserved:
+                raise ValueError(
+                    f"Saldo free tidak cukup untuk menahan margin GTC (${margin_reserved:.2f} > ${state['cash']:.2f})."
+                )
+            self.db.update_account_state(cash=state["cash"] - margin_reserved)
+            open_row = self.db.upsert_open_order(
+                client_order_id=str(ord_res["client_order_id"]),
+                symbol=sym,
+                side=req_side,
+                qty=ord_qty,
+                limit_price=ord_px,
+                stop_loss=plan.stop_loss,
+                take_profit=plan.take_profit,
+                tp1_price=plan.tp1_price,
+                atr_at_entry=atr_val,
+                leverage=lev,
+                margin_reserved=margin_reserved,
+                strategy_id="MANUAL_GTC",
+                notes=f"[GTC {req_side} {lev}x] {note_clean}",
+                status="OPEN",
+                broker_mode=str(ord_res.get("broker_mode") or effective_broker_mode),
+                exchange_order_id=str(ord_res.get("exchange_order_id") or ""),
+                expected_price=live_price,
+            )
+            self._exchange_balance_cache = None
+            immediate_fill = str(ord_res.get("status") or "").upper() == "FILLED"
+            if not immediate_fill and str(open_row["broker_mode"]) == "PAPER_LOCAL":
+                immediate_fill = (live_price <= ord_px) if req_side == "LONG" else (live_price >= ord_px)
+            if immediate_fill:
+                promoted = self.promote_filled_open_order_sync(
+                    open_row,
+                    fill_price=float(ord_res.get("fill_price") or ord_px),
+                    filled_qty=float(ord_res.get("filled_qty") or ord_qty),
+                    fill_fee=float(ord_res["fee"]) if float(ord_res.get("fee") or 0.0) > 0 else None,
+                    exchange_order_id=str(ord_res.get("exchange_order_id") or ""),
+                )
+                return {
+                    **preview,
+                    "dry_run": False,
+                    "resting": False,
+                    "order_status": "FILLED",
+                    "client_order_id": open_row["client_order_id"],
+                    "exchange_order_id": open_row["exchange_order_id"],
+                    "promoted": promoted,
+                    "summary": self.get_portfolio_summary(refresh_prices=False),
+                }
+            return {
+                **preview,
+                "dry_run": False,
+                "resting": True,
+                "order_status": "OPEN",
+                "order": open_row,
+                "client_order_id": open_row["client_order_id"],
+                "exchange_order_id": open_row["exchange_order_id"],
+                "summary": self.get_portfolio_summary(refresh_prices=False),
+            }
 
         current_exposure = sum(
             p["qty"] * self.last_prices.get(p["symbol"], p["entry_price"]) * self._position_fx_rate(p)
@@ -2062,7 +2332,6 @@ class PaperTradingEngine:
         actual_margin = fill.notional / lev
         new_cash = state["cash"] - (actual_margin + fill.fee)
         self.db.update_account_state(cash=new_cash)
-        note_clean = note.strip() or f"Manual {req_side} Ticket"
         self.db.upsert_position(
             symbol=sym,
             qty=fill.qty,
@@ -2085,6 +2354,10 @@ class PaperTradingEngine:
             margin_used=actual_margin,
             liquidation_price=plan.liquidation_price,
             strategy_id="MANUAL_TICKET",
+            order_type=fill.order_type,
+            maker_filled=fill.maker_filled,
+            expected_price=live_price,
+            spread_pct=fill.spread_pct,
         )
         self.notifier.notify_entry(
             symbol=f"{sym} (MANUAL {req_side} {lev}x)",
@@ -2135,8 +2408,305 @@ class PaperTradingEngine:
                 limit_price,
             )
             if not dry_run:
-                await self._broadcast("position_opened", res)
+                if res.get("resting") and res.get("order_status") == "OPEN":
+                    await self._broadcast("open_order_placed", res)
+                else:
+                    await self._broadcast("position_opened", res)
             return res
+
+    def _finalize_canceled_open_order_sync(
+        self, open_ord: dict[str, Any], status: str = "CANCELED"
+    ) -> dict[str, Any] | None:
+        cid = str(open_ord.get("client_order_id") or "")
+        if not cid:
+            return None
+        fresh = self.db.get_open_order_by_client_id(cid)
+        if fresh is None or str(fresh.get("status", "")).upper() != "OPEN":
+            return None
+        reserved = float(fresh.get("margin_reserved") or 0.0)
+        if reserved > 0:
+            state = self.db.get_account_state()
+            self.db.update_account_state(cash=float(state["cash"]) + reserved)
+        updated = self.db.update_open_order_status(cid, status)
+        return {
+            "order": updated,
+            "refunded_margin": round(reserved, 4),
+            "summary": self.get_portfolio_summary(refresh_prices=False),
+        }
+
+    def promote_filled_open_order_sync(
+        self,
+        open_ord: dict[str, Any],
+        fill_price: float,
+        filled_qty: float | None = None,
+        fill_fee: float | None = None,
+        exchange_order_id: str = "",
+    ) -> dict[str, Any] | None:
+        cid = str(open_ord.get("client_order_id") or "")
+        fresh = self.db.get_open_order_by_client_id(cid) if cid else open_ord
+        if fresh is None or str(fresh.get("status", "")).upper() != "OPEN":
+            return None
+
+        sym = str(fresh["symbol"])
+        if self.db.get_position(sym) is not None:
+            self._finalize_canceled_open_order_sync(fresh, "CANCELED")
+            return None
+
+        pos_side = "SHORT" if str(fresh.get("side", "LONG")).upper() == "SHORT" else "LONG"
+        lev = max(1, int(fresh.get("leverage", 1) or 1))
+        qty = float(filled_qty if (filled_qty and filled_qty > 0) else fresh["qty"])
+        px = float(fill_price if fill_price > 0 else fresh["limit_price"])
+        fx_rate = self._fx_rate(sym)
+        notional = qty * px * fx_rate
+        actual_margin = notional / lev
+        reserved = float(fresh.get("margin_reserved") or 0.0)
+        fee = (
+            float(fill_fee)
+            if (fill_fee is not None and fill_fee >= 0)
+            else (notional * self.risk_manager.params.fee_rate * 0.4)
+        )
+
+        # Rebalance cash: return reserved margin and deduct actual fill margin + maker fee
+        state = self.db.get_account_state()
+        new_cash = max(0.0, float(state["cash"]) + reserved - (actual_margin + fee))
+        self.db.update_account_state(cash=new_cash)
+
+        sl = float(fresh.get("stop_loss") or 0.0)
+        tp = float(fresh.get("take_profit") or 0.0)
+        if sl <= 0:
+            sl = px * (1.03 if pos_side == "SHORT" else 0.97)
+        if tp <= 0:
+            tp = px * (0.94 if pos_side == "SHORT" else 1.06)
+        tp1 = float(fresh.get("tp1_price") or (px + (tp - px) * 0.5))
+
+        broker_mode = str(fresh.get("broker_mode") or self.broker.mode)
+        ex_oid = exchange_order_id or str(fresh.get("exchange_order_id") or "")
+        sl_order_id = ""
+        tp_order_id = ""
+        if broker_mode != "PAPER_LOCAL" and self.broker.mode == broker_mode and self.broker.enable_exchange_native_sl_tp:
+            prot = self.broker.place_protective_orders(
+                symbol=sym, qty=qty, stop_loss=sl, take_profit=tp, pos_side=pos_side
+            )
+            sl_order_id = prot.get("sl_order_id", "")
+            tp_order_id = prot.get("tp_order_id", "")
+
+        liq_px = (
+            px * (1.0 + max(0.05, (1.0 / lev) * 0.92))
+            if pos_side == "SHORT"
+            else px * max(0.05, 1.0 - (1.0 / lev) * 0.92)
+        )
+        self.db.update_open_order_status(cid, "FILLED", exchange_order_id=ex_oid or None)
+        self.db.upsert_position(
+            symbol=sym,
+            qty=qty,
+            entry_price=px,
+            stop_loss=sl,
+            take_profit=tp,
+            highest_price=px,
+            atr_at_entry=float(fresh.get("atr_at_entry") or (px * 0.015)),
+            ai_log_id=fresh.get("ai_log_id"),
+            notes=str(fresh.get("notes") or f"[GTC FILLED {pos_side}]"),
+            broker_mode=broker_mode,
+            exchange_order_id=ex_oid,
+            tp1_price=tp1,
+            tp1_hit=False,
+            initial_qty=qty,
+            sl_order_id=sl_order_id,
+            tp_order_id=tp_order_id,
+            client_order_id=cid,
+            side=pos_side,
+            leverage=lev,
+            margin_used=actual_margin,
+            liquidation_price=liq_px,
+            strategy_id=str(fresh.get("strategy_id") or "MANUAL_GTC"),
+            order_type="LIMIT_GTC",
+            maker_filled=True,
+            expected_price=float(fresh.get("expected_price") or px),
+            spread_pct=0.0,
+        )
+        self.notifier.notify_entry(
+            symbol=f"{sym} (GTC FILLED {pos_side} {lev}x)",
+            entry_price=px,
+            qty=qty,
+            stop_loss=sl,
+            take_profit=tp,
+            ml_prob=0.5,
+            regime="LIMIT_GTC",
+            ai_decision="FILLED",
+            broker_mode=broker_mode,
+            reasoning=f"Limit GTC @ ${px:.4f} terisi penuh.",
+        )
+        self._exchange_balance_cache = None
+        return {
+            "symbol": sym,
+            "side": pos_side,
+            "client_order_id": cid,
+            "exchange_order_id": ex_oid,
+            "entry_price": round(px, 6),
+            "qty": round(qty, 6),
+            "summary": self.get_portfolio_summary(refresh_prices=False),
+        }
+
+    def cancel_open_order_sync(self, client_order_id: str) -> dict[str, Any]:
+        ord_row = self.db.get_open_order_by_client_id(client_order_id)
+        if ord_row is None or str(ord_row.get("status", "")).upper() != "OPEN":
+            raise KeyError(f"Open order {client_order_id} tidak ditemukan atau sudah tidak aktif.")
+        sym = str(ord_row["symbol"])
+        b_mode = str(ord_row.get("broker_mode") or "PAPER_LOCAL")
+        if b_mode != "PAPER_LOCAL" and b_mode == self.broker.mode:
+            cancel_res = self.broker.cancel_exchange_order(
+                symbol=sym,
+                exchange_order_id=str(ord_row.get("exchange_order_id") or ""),
+                client_order_id=client_order_id,
+            )
+            if cancel_res.get("already_filled"):
+                promoted = self.promote_filled_open_order_sync(
+                    ord_row,
+                    fill_price=float(cancel_res.get("avg_price") or ord_row["limit_price"]),
+                    filled_qty=float(cancel_res.get("filled_qty") or ord_row["qty"]),
+                )
+                return {"already_filled": True, "promoted": promoted}
+        res = self._finalize_canceled_open_order_sync(ord_row, "CANCELED")
+        self._exchange_balance_cache = None
+        return res or {"canceled": True}
+
+    async def cancel_open_order(self, client_order_id: str) -> dict[str, Any]:
+        async with self._cycle_lock:
+            res = await asyncio.to_thread(self.cancel_open_order_sync, client_order_id)
+            if res.get("already_filled"):
+                await self._broadcast("open_order_filled", res.get("promoted") or {})
+            else:
+                await self._broadcast("open_order_canceled", res)
+            return res
+
+    def modify_position_sync(
+        self,
+        symbol: str,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        move_to_breakeven: bool = False,
+    ) -> dict[str, Any]:
+        """Update Stop-Loss / Take-Profit (or lock Break-Even) on an open position + exchange SL."""
+        sym = normalize_instrument_symbol(symbol)
+        pos = self.db.get_position(sym)
+        if pos is None:
+            raise KeyError(f"Tidak ada posisi aktif untuk {sym}.")
+
+        pos_side = "SHORT" if str(pos.get("side", "LONG")).upper() == "SHORT" else "LONG"
+        entry = float(pos["entry_price"])
+        cur_sl = float(pos["stop_loss"])
+        cur_tp = float(pos["take_profit"])
+        mark = float(self.last_prices.get(sym) or entry)
+
+        target_sl = float(stop_loss) if (stop_loss is not None and stop_loss > 0) else cur_sl
+        target_tp = float(take_profit) if (take_profit is not None and take_profit > 0) else cur_tp
+
+        if move_to_breakeven:
+            fee_buf = float(self.risk_manager.params.fee_rate) * 2.2
+            be_px = entry * (1.0 - fee_buf) if pos_side == "SHORT" else entry * (1.0 + fee_buf)
+            if pos_side == "LONG" and mark <= be_px:
+                raise ValueError(
+                    f"Harga pasar (${mark:.4f}) belum melewati Break-Even + fee (${be_px:.4f})."
+                )
+            if pos_side == "SHORT" and mark >= be_px:
+                raise ValueError(
+                    f"Harga pasar (${mark:.4f}) belum turun melewati Break-Even + fee (${be_px:.4f})."
+                )
+            target_sl = round(be_px, 6)
+
+        if pos_side == "LONG":
+            if target_sl >= mark or target_tp <= mark:
+                raise ValueError(
+                    f"Untuk LONG, pastikan SL (${target_sl:.4f}) < Harga (${mark:.4f}) < TP (${target_tp:.4f})."
+                )
+        else:
+            if target_sl <= mark or target_tp >= mark:
+                raise ValueError(
+                    f"Untuk SHORT, pastikan TP (${target_tp:.4f}) < Harga (${mark:.4f}) < SL (${target_sl:.4f})."
+                )
+
+        sl_changed = abs(target_sl - cur_sl) > 1e-9
+        new_sl_order_id = str(pos.get("sl_order_id") or "")
+        if (
+            sl_changed
+            and pos.get("broker_mode") == self.broker.mode
+            and self.broker.mode != "PAPER_LOCAL"
+            and self.broker.enable_exchange_native_sl_tp
+        ):
+            new_sl_order_id = self.broker.replace_stop_loss_order(
+                symbol=sym,
+                qty=float(pos["qty"]),
+                new_stop_loss=target_sl,
+                old_sl_order_id=new_sl_order_id,
+                pos_side=pos_side,
+            )
+
+        notes = str(pos.get("notes") or "")
+        if move_to_breakeven and "[BE✓]" not in notes:
+            notes = f"{notes} [BE✓]".strip()
+
+        updated = self.db.update_position_protection(
+            symbol=sym,
+            stop_loss=target_sl,
+            take_profit=target_tp,
+            sl_order_id=new_sl_order_id,
+            notes=notes,
+        )
+        return {
+            "symbol": sym,
+            "side": pos_side,
+            "stop_loss": round(target_sl, 6),
+            "take_profit": round(target_tp, 6),
+            "move_to_breakeven": bool(move_to_breakeven),
+            "sl_order_id": new_sl_order_id,
+            "position": updated,
+            "summary": self.get_portfolio_summary(refresh_prices=False),
+        }
+
+    async def modify_position(
+        self,
+        symbol: str,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        move_to_breakeven: bool = False,
+    ) -> dict[str, Any]:
+        """Thread/async-safe SL/TP modification & Break-Even lock serialized via _cycle_lock."""
+        async with self._cycle_lock:
+            res = await asyncio.to_thread(
+                self.modify_position_sync, symbol, stop_loss, take_profit, move_to_breakeven
+            )
+            await self._broadcast("position_updated", res)
+            return res
+
+    async def _evaluate_ws_price_alerts(self, symbol: str, price: float) -> None:
+        alerts = self.db.get_price_alerts(active_only=True, symbol=symbol)
+        if not alerts:
+            return
+        for al in alerts:
+            cond = str(al.get("condition", "ABOVE")).upper()
+            target = float(al.get("target_price") or 0.0)
+            if target <= 0:
+                continue
+            hit = (price <= target) if cond == "BELOW" else (price >= target)
+            if not hit:
+                continue
+            triggered = self.db.mark_price_alert_triggered(int(al["id"]), price)
+            if triggered is None:
+                continue
+            note_txt = str(al.get("note") or "").strip()
+            msg_body = f"{symbol} menembus target {cond} ${target:,.4f} (harga aktual ${price:,.4f})."
+            if note_txt:
+                msg_body = f"{msg_body}\nCatatan: {note_txt}"
+            asyncio.create_task(
+                asyncio.to_thread(
+                    self.notifier.send,
+                    f"PRICE ALERT · {symbol}",
+                    msg_body,
+                    "warning",
+                    [("Condition", f"{cond} ${target:,.4f}"), ("Live Price", f"${price:,.4f}")],
+                )
+            )
+            await self._broadcast("price_alert_triggered", triggered)
 
     def get_exchange_balance_snapshot(self, force: bool = False) -> dict[str, Any]:
         """Return cached Testnet/Live exchange USDT & coin balances without slowing PAPER_LOCAL."""
@@ -2379,6 +2949,7 @@ class PaperTradingEngine:
             margin_used=remaining_margin,
             liquidation_price=pos_liq,
             strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
+            **self._pos_exec_meta(pos),
         )
         trade_id = self.db.insert_trade(
             symbol=sym,
@@ -2396,6 +2967,7 @@ class PaperTradingEngine:
             broker_mode=broker_mode,
             exchange_order_id=order_id,
             strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
+            **self._pos_exec_meta(pos),
         )
         self.notifier.notify_exit(
             symbol=sym,
@@ -2508,6 +3080,7 @@ class PaperTradingEngine:
             broker_mode=broker_mode,
             exchange_order_id=order_id,
             strategy_id=str(pos.get("strategy_id") or "TREND_RIDER"),
+            **self._pos_exec_meta(pos),
         )
         self.notifier.notify_exit(
             symbol=sym,
@@ -2547,6 +3120,15 @@ class PaperTradingEngine:
         upnl = ((entry - mark_price) * qty * fx) if side == "SHORT" else ((mark_price - entry) * qty * fx)
         return margin, upnl
 
+    @staticmethod
+    def _pos_exec_meta(pos: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "order_type": str(pos.get("order_type") or "MARKET"),
+            "maker_filled": bool(pos.get("maker_filled", False)),
+            "expected_price": float(pos.get("expected_price") or pos.get("entry_price") or 0.0),
+            "spread_pct": float(pos.get("spread_pct") or 0.0),
+        }
+
     def _compute_equity(self, cash: float, positions: list[dict[str, Any]]) -> float:
         pos_val = sum(
             sum(
@@ -2558,7 +3140,11 @@ class PaperTradingEngine:
             )
             for p in positions
         )
-        return float(cash) + float(pos_val)
+        reserved_open = sum(
+            float(o.get("margin_reserved") or 0.0)
+            for o in self.db.get_open_orders(status="OPEN")
+        )
+        return float(cash) + float(pos_val) + float(reserved_open)
 
     def _persist_quant_telemetry(self) -> None:
         try:
@@ -2696,7 +3282,10 @@ class PaperTradingEngine:
                 }
             )
 
-        equity = state["cash"] + positions_value
+        open_orders = self.db.get_open_orders(status="OPEN")
+        price_alerts = self.db.get_price_alerts(active_only=False, limit=60)
+        reserved_open = sum(float(o.get("margin_reserved") or 0.0) for o in open_orders)
+        equity = state["cash"] + reserved_open + positions_value
         peak_equity = max(state["peak_equity"], equity)
         initial = state["initial_capital"]
         total_pnl = equity - initial
@@ -2797,6 +3386,9 @@ class PaperTradingEngine:
             "win_rate_pct": round(win_rate, 2),
             "profit_factor": round(profit_factor, 3),
             "positions": enriched_positions,
+            "open_orders": open_orders,
+            "price_alerts": price_alerts,
+            "reserved_open_margin": round(reserved_open, 2),
             "latest_scans": list(self.latest_scans.values()),
             "latest_derivatives": self.latest_derivatives,
             "quant_telemetry": {

@@ -29,9 +29,11 @@ from bot.api.schemas import (
     LoginRequest,
     ManualCloseRequest,
     ManualEntryRequest,
+    ModifyPositionRequest,
     OptimizerRequest,
     PasswordChangeRequest,
     PortfolioBacktestRequest,
+    PriceAlertRequest,
     ResetAccountRequest,
     ScannerRunRequest,
     SettingsUpdateRequest,
@@ -602,6 +604,36 @@ def create_app(
             if pd.notna(r.bb_lower)
         ]
 
+        # Session / rolling VWAP and RSI(14) overlays for Pro Charting
+        vwap_series: list[dict[str, Any]] = []
+        rsi14_series: list[dict[str, Any]] = []
+        if not featured.empty:
+            typ_px = (
+                featured["high"].astype(float)
+                + featured["low"].astype(float)
+                + featured["close"].astype(float)
+            ) / 3.0
+            vols = featured["volume"].astype(float).clip(lower=0.0)
+            tpv = typ_px * vols
+            if TIMEFRAME_MS.get(tf, 3_600_000) < 14_400_000:
+                utc_days = pd.to_datetime(featured["timestamp"], unit="ms", utc=True).dt.floor("D")
+                cum_tpv = tpv.groupby(utc_days).cumsum()
+                cum_vol = vols.groupby(utc_days).cumsum()
+            else:
+                cum_tpv = tpv.rolling(20, min_periods=1).sum()
+                cum_vol = vols.rolling(20, min_periods=1).sum()
+            vwap_vals = cum_tpv / cum_vol.replace(0.0, float("nan"))
+            for ts_ms, v_val, r_val in zip(
+                featured["timestamp"],
+                vwap_vals,
+                featured.get("rsi_14_raw", pd.Series(dtype=float)),
+            ):
+                t_sec = int(int(ts_ms) // 1000)
+                if pd.notna(v_val):
+                    vwap_series.append({"time": t_sec, "value": round(float(v_val), 6)})
+                if pd.notna(r_val):
+                    rsi14_series.append({"time": t_sec, "value": round(float(r_val), 2)})
+
         trades = db.get_trades(limit=50, symbol=sym)
         pos = db.get_position(sym)
         markers: list[dict[str, Any]] = []
@@ -664,6 +696,8 @@ def create_app(
             "ema50": ema50,
             "bbUpper": bb_upper,
             "bbLower": bb_lower,
+            "vwap": vwap_series,
+            "rsi14": rsi14_series,
             "markers": markers,
             "technicals": summarize_latest_technicals(featured),
             "derivatives": deriv_snap,
@@ -677,6 +711,8 @@ def create_app(
             "recent_trades": await asyncio.to_thread(engine.get_recent_trades_snapshot, sym, 30),
             "ticker_24h": await asyncio.to_thread(engine.get_ticker_stats_snapshot, sym),
             "position": pos,
+            "open_orders": db.get_open_orders(status="OPEN", symbol=sym),
+            "alerts": db.get_price_alerts(active_only=True, symbol=sym),
         }
 
     @app.get("/api/positions")
@@ -716,6 +752,61 @@ def create_app(
         summary = await asyncio.to_thread(engine.get_portfolio_summary, False)
         await ws_manager.broadcast({"type": "position_closed", "data": {"symbol": sym, "trade": trade, "summary": summary}})
         return {"trade": trade, "summary": summary}
+
+    @app.patch("/api/positions/{symbol:path}")
+    async def modify_position_endpoint(symbol: str, req: ModifyPositionRequest) -> dict[str, Any]:
+        sym = _normalize_symbol(symbol)
+        try:
+            res = await engine.modify_position(
+                sym,
+                stop_loss=req.stop_loss,
+                take_profit=req.take_profit,
+                move_to_breakeven=req.move_to_breakeven,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return res
+
+    @app.get("/api/orders")
+    async def list_open_orders(status: str = Query(default="OPEN")) -> dict[str, Any]:
+        clean = None if str(status).upper() == "ALL" else str(status).upper()
+        return {"orders": db.get_open_orders(status=clean)}
+
+    @app.delete("/api/orders/{client_order_id}")
+    async def cancel_open_order_endpoint(client_order_id: str) -> dict[str, Any]:
+        try:
+            return await engine.cancel_open_order(client_order_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/alerts")
+    async def list_price_alerts(active_only: bool = Query(default=False)) -> dict[str, Any]:
+        return {"alerts": db.get_price_alerts(active_only=active_only, limit=100)}
+
+    @app.post("/api/alerts")
+    async def create_price_alert_endpoint(req: PriceAlertRequest) -> dict[str, Any]:
+        sym = _normalize_symbol(req.symbol)
+        alert = db.create_price_alert(
+            symbol=sym,
+            condition=req.condition,
+            target_price=req.target_price,
+            note=req.note,
+        )
+        await ws_manager.broadcast({"type": "price_alert_created", "data": alert})
+        return {"alert": alert, "alerts": db.get_price_alerts(active_only=False, limit=60)}
+
+    @app.delete("/api/alerts/{alert_id}")
+    async def delete_price_alert_endpoint(alert_id: int) -> dict[str, Any]:
+        removed = db.delete_price_alert(alert_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Price alert tidak ditemukan.")
+        return {"deleted": True, "id": alert_id, "alerts": db.get_price_alerts(active_only=False, limit=60)}
 
     @app.get("/api/trades")
     async def list_trades(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
@@ -1199,6 +1290,10 @@ def create_app(
     async def get_ops_health() -> dict[str, Any]:
         return await asyncio.to_thread(engine.get_ops_health)
 
+    @app.get("/api/ops/readiness")
+    async def get_ops_readiness() -> dict[str, Any]:
+        return await asyncio.to_thread(engine.get_live_readiness_report)
+
     @app.get("/api/scanner/latest")
     async def get_latest_scanner() -> dict[str, Any]:
         return engine.last_scanner_result or {
@@ -1234,6 +1329,10 @@ def create_app(
     @app.get("/api/ai/providers")
     async def get_ai_providers_status() -> dict[str, Any]:
         return gemini_validator.get_providers_status()
+
+    @app.post("/api/ai/probe")
+    async def probe_ai_providers() -> dict[str, Any]:
+        return await asyncio.to_thread(gemini_validator.probe_configured_providers)
 
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:

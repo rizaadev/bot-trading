@@ -101,6 +101,9 @@ const state = {
     ema50Series: null,
     bbUpperSeries: null,
     bbLowerSeries: null,
+    vwapSeries: null,
+    rsiChart: null,
+    rsiSeries: null,
     paperEq: null,
     paperEqSeries: null,
     backtest: null,
@@ -110,6 +113,7 @@ const state = {
     pfEqSeries: null,
     pfBenchSeries: null,
   },
+  syncingRsiScale: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -403,7 +407,7 @@ function applyThemeToCharts() {
       horzLine: { color: PALETTE.crossLine, labelBackgroundColor: PALETTE.crossBg },
     },
   };
-  for (const ch of [state.charts.main, state.charts.paperEq, state.charts.backtest, state.charts.portfolio]) {
+  for (const ch of [state.charts.main, state.charts.rsiChart, state.charts.paperEq, state.charts.backtest, state.charts.portfolio]) {
     if (ch) ch.applyOptions(shared);
   }
   if (state.charts.candleSeries) {
@@ -418,6 +422,8 @@ function applyThemeToCharts() {
   if (state.charts.ema50Series) state.charts.ema50Series.applyOptions({ color: PALETTE.accent });
   if (state.charts.bbUpperSeries) state.charts.bbUpperSeries.applyOptions({ color: PALETTE.inkMuted });
   if (state.charts.bbLowerSeries) state.charts.bbLowerSeries.applyOptions({ color: PALETTE.inkMuted });
+  if (state.charts.vwapSeries) state.charts.vwapSeries.applyOptions({ color: PALETTE.accent });
+  if (state.charts.rsiSeries) state.charts.rsiSeries.applyOptions({ color: PALETTE.tech });
   if (state.charts.paperEqSeries) {
     const isLight = document.documentElement.getAttribute("data-theme") === "light";
     state.charts.paperEqSeries.applyOptions({
@@ -501,6 +507,50 @@ function initCharts() {
     lastValueVisible: false,
     visible: false,
   });
+  state.charts.vwapSeries = mainChart.addLineSeries({
+    color: PALETTE.accent,
+    lineWidth: 1.5,
+    lineStyle: LightweightCharts.LineStyle.Dashed,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    visible: false,
+  });
+
+  const rsiEl = $("rsiChart");
+  if (rsiEl) {
+    const rsiChart = LightweightCharts.createChart(rsiEl, {
+      ...chartBaseOptions(116),
+      rightPriceScale: { borderColor: PALETTE.hairline, autoScale: true },
+    });
+    const rsiSeries = rsiChart.addLineSeries({
+      color: PALETTE.tech,
+      lineWidth: 1.5,
+      priceLineVisible: false,
+      lastValueVisible: true,
+    });
+    rsiSeries.createPriceLine({ price: 70, color: PALETTE.neg, lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: false });
+    rsiSeries.createPriceLine({ price: 30, color: PALETTE.pos, lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: false });
+    state.charts.rsiChart = rsiChart;
+    state.charts.rsiSeries = rsiSeries;
+    mainChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (!range || state.syncingRsiScale || !state.charts.rsiChart) return;
+      state.syncingRsiScale = true;
+      try {
+        state.charts.rsiChart.timeScale().setVisibleLogicalRange(range);
+      } finally {
+        state.syncingRsiScale = false;
+      }
+    });
+    rsiChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (!range || state.syncingRsiScale || !state.charts.main) return;
+      state.syncingRsiScale = true;
+      try {
+        state.charts.main.timeScale().setVisibleLogicalRange(range);
+      } finally {
+        state.syncingRsiScale = false;
+      }
+    });
+  }
 
   mainChart.subscribeCrosshairMove((param) => {
     const hud = $("chartCrosshairHud");
@@ -550,6 +600,7 @@ function initCharts() {
 
   const ro = new ResizeObserver(() => resizeCharts());
   ro.observe(mainEl);
+  if ($("rsiChart")) ro.observe($("rsiChart"));
   ro.observe(eqEl);
   ro.observe(btEl);
   ro.observe(pfEl);
@@ -558,6 +609,9 @@ function initCharts() {
 function resizeCharts() {
   if (state.charts.main && $("mainChart").clientWidth > 0) {
     state.charts.main.applyOptions({ width: $("mainChart").clientWidth });
+  }
+  if (state.charts.rsiChart && $("rsiChart")?.clientWidth > 0) {
+    state.charts.rsiChart.applyOptions({ width: $("rsiChart").clientWidth });
   }
   if (state.charts.paperEq && $("paperEquityChart").clientWidth > 0) {
     state.charts.paperEq.applyOptions({ width: $("paperEquityChart").clientWidth });
@@ -813,7 +867,7 @@ function fillManualLimitPrice(px) {
   if (!Number.isFinite(num) || num <= 0) return;
   const modeSel = $("manualOrderMode");
   const limInp = $("manualLimitPrice");
-  if (modeSel) modeSel.value = "LIMIT";
+  if (modeSel && modeSel.value !== "LIMIT_GTC") modeSel.value = "LIMIT";
   if (limInp) {
     limInp.classList.remove("hidden");
     limInp.value = String(num);
@@ -1040,8 +1094,6 @@ function syncPositionPriceLines() {
   }
   state.posPriceLines = [];
   if (!($("chkChartPosLines")?.checked ?? true)) return;
-  const pos = (state.summary?.positions || []).find((p) => p.symbol === state.selectedSymbol);
-  if (!pos) return;
   const addLine = (price, color, title, style = LightweightCharts.LineStyle.Dashed) => {
     const px = Number(price || 0);
     if (!Number.isFinite(px) || px <= 0) return;
@@ -1056,14 +1108,29 @@ function syncPositionPriceLines() {
       })
     );
   };
-  addLine(pos.entry_price, PALETTE.tech, `ENTRY ${pos.side}`, LightweightCharts.LineStyle.Solid);
-  addLine(pos.stop_loss, PALETTE.neg, "SL");
-  if (!pos.tp1_hit && Number(pos.tp1_price || 0) > 0) {
-    addLine(pos.tp1_price, PALETTE.accent, "TP1", LightweightCharts.LineStyle.Dotted);
+  const pos = (state.summary?.positions || []).find((p) => p.symbol === state.selectedSymbol);
+  if (pos) {
+    addLine(pos.entry_price, PALETTE.tech, `ENTRY ${pos.side}`, LightweightCharts.LineStyle.Solid);
+    addLine(pos.stop_loss, PALETTE.neg, "SL");
+    if (!pos.tp1_hit && Number(pos.tp1_price || 0) > 0) {
+      addLine(pos.tp1_price, PALETTE.accent, "TP1", LightweightCharts.LineStyle.Dotted);
+    }
+    addLine(pos.take_profit, PALETTE.pos, "TP2");
+    if (Number(pos.liquidation_price || 0) > 0) {
+      addLine(pos.liquidation_price, "#F43F5E", "LIQ", LightweightCharts.LineStyle.Dotted);
+    }
   }
-  addLine(pos.take_profit, PALETTE.pos, "TP2");
-  if (Number(pos.liquidation_price || 0) > 0) {
-    addLine(pos.liquidation_price, "#F43F5E", "LIQ", LightweightCharts.LineStyle.Dotted);
+  const openOrders = (state.summary?.open_orders || []).filter(
+    (o) => o.symbol === state.selectedSymbol && String(o.status || "OPEN").toUpperCase() === "OPEN"
+  );
+  for (const ord of openOrders) {
+    addLine(ord.limit_price, "#38BDF8", `GTC ${ord.side}`, LightweightCharts.LineStyle.Dotted);
+  }
+  const alerts = (state.summary?.price_alerts || []).filter(
+    (a) => a.symbol === state.selectedSymbol && !a.triggered
+  );
+  for (const al of alerts) {
+    addLine(al.target_price, PALETTE.accent, `ALERT ${al.condition === "BELOW" ? "<=" : ">="}`, LightweightCharts.LineStyle.Dashed);
   }
 }
 
@@ -1910,6 +1977,8 @@ function renderSummary(s) {
             <td class="mono num pos-upnl-cell ${cls}">${p.unrealized_pnl >= 0 ? "+" : ""}${fmtUsd(p.unrealized_pnl)} (${fmtPct(p.unrealized_pnl_pct)})</td>
             <td class="col-sticky-action">
               <div class="pos-actions-row">
+                <button type="button" class="btn btn-secondary btn-xs btn-be-pos" data-be-sym="${escapeHtml(p.symbol)}" title="Kunci SL ke Break-Even (+ fee)">BE</button>
+                <button type="button" class="btn btn-secondary btn-xs btn-edit-pos" data-edit-sym="${escapeHtml(p.symbol)}" title="Ubah SL / TP posisi ini">Edit</button>
                 <button type="button" class="btn btn-secondary btn-xs btn-close-pos" data-close-sym="${escapeHtml(p.symbol)}" data-close-ratio="0.5" title="Tutup sebagian 50% posisi">50%</button>
                 <button type="button" class="btn btn-danger-outline btn-xs btn-close-pos" data-close-sym="${escapeHtml(p.symbol)}" data-close-ratio="1">Close</button>
               </div>
@@ -1919,11 +1988,84 @@ function renderSummary(s) {
       })
       .join("");
   }
+  renderOpenOrders(s.open_orders || []);
+  renderPriceAlerts(s.price_alerts || []);
   syncPositionPriceLines();
   if (s.quant_telemetry) {
     renderQuantTelemetry(s.quant_telemetry);
   }
   renderLiveOpsBar(s);
+}
+
+function renderOpenOrders(orders) {
+  const body = $("openOrdersBody");
+  const badge = $("openOrdersCount");
+  const list = Array.isArray(orders) ? orders : [];
+  if (badge) {
+    badge.textContent = `${list.length} OPEN`;
+    badge.className = `stamp ${list.length > 0 ? "stamp-tech" : "stamp-muted"}`;
+  }
+  if (!body) return;
+  if (!list.length) {
+    body.innerHTML = `<tr><td colspan="7" class="empty-cell">Tidak ada Limit GTC order menggantung saat ini.</td></tr>`;
+    return;
+  }
+  body.innerHTML = list
+    .map((o) => {
+      const side = String(o.side || "LONG").toUpperCase();
+      const lev = Number(o.leverage || 1);
+      const sideCls = side === "SHORT" ? "stamp-neg" : "stamp-pos";
+      const qCur = inferQuoteCurrency(o.symbol);
+      const bCls = o.broker_mode === "EXCHANGE_LIVE" ? "stamp-neg" : o.broker_mode === "EXCHANGE_TESTNET" ? "stamp-pos" : "stamp-muted";
+      return `
+        <tr>
+          <td><strong class="mono">${escapeHtml(o.symbol)}</strong> <span class="stamp ${sideCls}">${side}${lev > 1 ? ` ${lev}x` : ""}</span></td>
+          <td><span class="stamp ${bCls}">${escapeHtml(o.broker_mode || "PAPER")}</span></td>
+          <td class="mono num">${Number(o.qty || 0).toFixed(6)}</td>
+          <td class="mono num"><strong>${fmtPrice(o.limit_price, qCur)}</strong></td>
+          <td class="mono num">${fmtUsd(o.margin_reserved)}</td>
+          <td class="mono small"><span class="text-neg">${fmtPrice(o.stop_loss, qCur)}</span> / <span class="text-pos">${fmtPrice(o.take_profit, qCur)}</span></td>
+          <td class="col-sticky-action">
+            <button type="button" class="btn btn-danger-outline btn-xs btn-cancel-open-order" data-cancel-oid="${escapeHtml(o.client_order_id)}">Cancel</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderPriceAlerts(alerts) {
+  const listEl = $("priceAlertsList");
+  const badge = $("activeAlertsBadge");
+  const list = Array.isArray(alerts) ? alerts : [];
+  const activeCount = list.filter((a) => !a.triggered).length;
+  if (badge) {
+    badge.textContent = `${activeCount} AKTIF`;
+    badge.className = `stamp ${activeCount > 0 ? "stamp-accent" : "stamp-muted"}`;
+  }
+  if (!listEl) return;
+  if (!list.length) {
+    listEl.innerHTML = `<span class="text-muted">Belum ada price alert aktif. Harga alert juga tampil sebagai garis putus-putus kuning di grafik.</span>`;
+    return;
+  }
+  listEl.innerHTML = list
+    .slice(0, 12)
+    .map((a) => {
+      const trig = Boolean(a.triggered);
+      const qCur = inferQuoteCurrency(a.symbol);
+      const op = a.condition === "BELOW" ? "≤" : "≥";
+      const noteTxt = a.note ? ` · ${escapeHtml(a.note)}` : "";
+      const trigTag = trig ? `<span class="stamp stamp-accent">TERPICU</span>` : `<span class="stamp stamp-tech">AKTIF</span>`;
+      return `
+        <span class="alert-chip ${trig ? "is-triggered" : ""}">
+          ${trigTag}
+          <strong>${escapeHtml(a.symbol)}</strong>
+          <span>${op} ${fmtPrice(a.target_price, qCur)}${noteTxt}</span>
+          <button type="button" class="alert-chip-del" data-del-alert="${a.id}" title="Hapus Alert">&times;</button>
+        </span>
+      `;
+    })
+    .join("");
 }
 
 function renderLiveAiCooldownStrip() {
@@ -2223,11 +2365,54 @@ function renderAnalytics(data) {
       .join("");
   }
 
+  renderExecutionQualityScorecard(ta.execution_quality);
   renderBreakdownTable($("anaRegimeBody"), ta.by_regime || []);
   if ($("anaStrategyBody")) renderBreakdownTable($("anaStrategyBody"), ta.by_strategy || []);
   renderBreakdownTable($("anaReasonBody"), ta.by_reason || []);
   renderBreakdownTable($("anaSymbolBody"), ta.by_symbol || []);
   renderMonteCarloGrid($("liveMonteCarloGrid"), ta.live_monte_carlo);
+}
+
+function renderExecutionQualityScorecard(eq) {
+  if (!eq) return;
+  if ($("eqMakerRate")) $("eqMakerRate").textContent = `${Number(eq.maker_fill_rate_pct || 0).toFixed(1)}%`;
+  if ($("eqMakerSub")) $("eqMakerSub").textContent = `${eq.maker_count || 0}/${eq.total_trades || 0} MAKER FILLS`;
+  if ($("eqSlipBps")) {
+    const bps = Number(eq.avg_slippage_bps || 0);
+    $("eqSlipBps").textContent = `${bps >= 0 ? "+" : ""}${bps.toFixed(2)} bps`;
+    $("eqSlipBps").className = `kpi-value mono ${bps <= 5 ? "text-pos" : "text-neg"}`;
+  }
+  if ($("eqSlipUsd")) $("eqSlipUsd").textContent = `TOTAL ${fmtUsd(eq.total_slippage_usd || 0)}`;
+  if ($("eqFeesUsd")) $("eqFeesUsd").textContent = fmtUsd(eq.total_fees_usd || 0);
+  if ($("eqSpreadSub")) $("eqSpreadSub").textContent = `AVG SPREAD ${Number(eq.avg_spread_pct || 0).toFixed(3)}%`;
+  const topMode = (eq.by_broker_mode || [])[0]?.broker_mode || "PAPER_LOCAL";
+  if ($("eqTopMode")) $("eqTopMode").textContent = topMode.replace("EXCHANGE_", "");
+
+  const body = $("eqOrderTypeBody");
+  if (!body) return;
+  const rows = [
+    ...(eq.by_order_type || []).map((r) => ({ ...r, label: `ORDER · ${r.order_type}` })),
+    ...(eq.by_broker_mode || []).map((r) => ({ ...r, label: `BROKER · ${r.broker_mode}` })),
+  ];
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="6" class="empty-cell">Belum ada data kualitas eksekusi.</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows
+    .map((r) => {
+      const cls = Number(r.total_pnl || 0) >= 0 ? "text-pos" : "text-neg";
+      return `
+        <tr>
+          <td><strong class="mono">${escapeHtml(r.label)}</strong></td>
+          <td class="mono num">${r.trades}</td>
+          <td class="mono num">${Number(r.maker_fill_rate_pct || 0).toFixed(1)}%</td>
+          <td class="mono num">${Number(r.avg_slippage_bps || 0).toFixed(2)} bps</td>
+          <td class="mono num">${fmtUsd(r.total_fees_usd || 0)}</td>
+          <td class="mono num ${cls}">${Number(r.total_pnl || 0) >= 0 ? "+" : ""}${fmtUsd(r.total_pnl || 0)}</td>
+        </tr>
+      `;
+    })
+    .join("");
 }
 
 /* ==================== Drift & Models Rendering ==================== */
@@ -2395,6 +2580,9 @@ function renderAiChainStamps(aiStatus, cfg = null) {
       const name = String(p.provider || "").toUpperCase();
       if (!p.configured) {
         return `<span class="stamp stamp-muted" title="Belum diisi API key">#${idx + 1} ${escapeHtml(name)}: OFF</span>`;
+      }
+      if (p.demoted || p.status === "DEMOTED") {
+        return `<span class="stamp stamp-warn" title="Auto-demoted ke akhir: ${escapeHtml(p.demote_reason || p.last_error || "Model 404/Billing")}">#${idx + 1} ${escapeHtml(name)}: DEMOTED</span>`;
       }
       if (p.status === "COOLDOWN") {
         return `<span class="stamp stamp-warn" title="${escapeHtml(p.last_error || "Cooldown kuota")}"><i class="led"></i>#${idx + 1} ${escapeHtml(name)}: ${p.cooldown_remaining_sec}s</span>`;
@@ -2625,6 +2813,39 @@ function renderOpsHealth(ops) {
   if (ops.last_scanner) {
     renderScannerResults(ops.last_scanner);
   }
+  if (ops.readiness) {
+    renderLiveReadinessGate(ops.readiness);
+  }
+}
+
+function renderLiveReadinessGate(rep) {
+  const badge = $("readinessScoreBadge");
+  const grid = $("readinessChecklistGrid");
+  if (!rep) return;
+  if (badge) {
+    badge.textContent = `${rep.passed_count || 0}/${rep.total_count || 6} SYARAT SIAP`;
+    badge.className = `stamp ${rep.ready_for_live ? "stamp-pos" : "stamp-warn"}`;
+  }
+  if (!grid) return;
+  const checks = rep.checks || [];
+  if (!checks.length) {
+    grid.innerHTML = `<div class="empty-box">Menunggu data kesiapan produksi...</div>`;
+    return;
+  }
+  grid.innerHTML = checks
+    .map((c) => {
+      const pass = Boolean(c.passed);
+      return `
+        <div class="readiness-item ${pass ? "is-pass" : "is-fail"}">
+          <div>
+            <div><strong>${pass ? "✓" : "○"} ${escapeHtml(c.label)}</strong></div>
+            <div class="text-muted">${escapeHtml(c.value || "")}</div>
+          </div>
+          <span class="stamp ${pass ? "stamp-pos" : "stamp-warn"}">${pass ? "SIAP" : "BELUM"}</span>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function renderScannerResults(data) {
@@ -2696,10 +2917,28 @@ function notifyWsFocusSymbol(sym) {
 function applyChartOverlayVisibility() {
   const showEma = Boolean($("chkChartEma")?.checked ?? true);
   const showBb = Boolean($("chkChartBb")?.checked ?? false);
+  const showVwap = Boolean($("chkChartVwap")?.checked ?? false);
+  const showRsi = Boolean($("chkChartRsi")?.checked ?? false);
   if (state.charts.ema21Series) state.charts.ema21Series.applyOptions({ visible: showEma });
   if (state.charts.ema50Series) state.charts.ema50Series.applyOptions({ visible: showEma });
   if (state.charts.bbUpperSeries) state.charts.bbUpperSeries.applyOptions({ visible: showBb });
   if (state.charts.bbLowerSeries) state.charts.bbLowerSeries.applyOptions({ visible: showBb });
+  if (state.charts.vwapSeries) state.charts.vwapSeries.applyOptions({ visible: showVwap });
+  const rsiWrap = $("rsiSubChartWrap");
+  if (rsiWrap) {
+    rsiWrap.classList.toggle("hidden", !showRsi);
+    if (showRsi) {
+      resizeCharts();
+      const range = state.charts.main?.timeScale().getVisibleLogicalRange();
+      if (range && state.charts.rsiChart) {
+        try {
+          state.charts.rsiChart.timeScale().setVisibleLogicalRange(range);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
   syncPositionPriceLines();
 }
 
@@ -2709,6 +2948,7 @@ async function loadMarketChart() {
   const reqId = ++state.chartReqId;
   state.selectedSymbol = sym;
   state.selectedTimeframe = tf;
+  if ($("alertTargetSymbolTag")) $("alertTargetSymbolTag").textContent = sym;
   state.prevObAsks.clear();
   state.prevObBids.clear();
   syncTimeframePills(tf);
@@ -2750,6 +2990,16 @@ async function loadMarketChart() {
       state.charts.ema50Series.setData(data.ema50);
       if (state.charts.bbUpperSeries) state.charts.bbUpperSeries.setData(data.bbUpper || []);
       if (state.charts.bbLowerSeries) state.charts.bbLowerSeries.setData(data.bbLower || []);
+      if (state.charts.vwapSeries) state.charts.vwapSeries.setData(data.vwap || []);
+      if (state.charts.rsiSeries) {
+        const rsiArr = data.rsi14 || [];
+        state.charts.rsiSeries.setData(rsiArr);
+        if ($("rsiLiveSubVal") && rsiArr.length) {
+          const lastRsi = Number(rsiArr[rsiArr.length - 1].value);
+          $("rsiLiveSubVal").textContent = Number.isFinite(lastRsi) ? lastRsi.toFixed(1) : "--";
+          $("rsiLiveSubVal").className = lastRsi >= 70 ? "text-neg" : lastRsi <= 30 ? "text-pos" : "text-accent";
+        }
+      }
       state.charts.candleSeries.setMarkers(data.markers || []);
       applyChartOverlayVisibility();
       state.charts.main.timeScale().fitContent();
@@ -2977,6 +3227,125 @@ async function closePosition(symbol, closeRatio = 1.0) {
   } catch (err) {
     toast(`Gagal menutup posisi: ${err.message}`, "err");
   }
+}
+
+async function lockBreakEvenPosition(symbol) {
+  try {
+    const res = await apiFetch(`/api/positions/${encodeURIComponent(symbol)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ move_to_breakeven: true }),
+    });
+    if (res.summary) renderSummary(res.summary);
+    toast(`Break-Even dikunci pada ${symbol} (SL -> ${fmtPrice(res.stop_loss, inferQuoteCurrency(symbol))}).`, "ok");
+  } catch (err) {
+    toast(`Gagal kunci Break-Even: ${err.message}`, "err");
+  }
+}
+
+let _editingPositionSym = null;
+function openEditPositionModal(symbol) {
+  const pos = (state.summary?.positions || []).find((p) => p.symbol === symbol);
+  if (!pos) return;
+  _editingPositionSym = symbol;
+  const qCur = pos.quote_currency || inferQuoteCurrency(symbol);
+  if ($("editPosTitle")) $("editPosTitle").textContent = `Edit SL / TP · ${symbol} (${pos.side})`;
+  if ($("editPosMeta")) {
+    $("editPosMeta").innerHTML = `Entry: <strong>${fmtPrice(pos.entry_price, qCur)}</strong> · Mark: <strong>${fmtPrice(pos.mark_price, qCur)}</strong> · Broker: <strong>${escapeHtml(pos.broker_mode)}</strong>`;
+  }
+  if ($("editPosSlInput")) $("editPosSlInput").value = Number(pos.stop_loss || 0);
+  if ($("editPosTpInput")) $("editPosTpInput").value = Number(pos.take_profit || 0);
+  $("editPosModal")?.classList.remove("hidden");
+}
+
+function closeEditPositionModal() {
+  _editingPositionSym = null;
+  $("editPosModal")?.classList.add("hidden");
+}
+
+async function cancelOpenOrder(clientOrderId) {
+  const confirmed = await openConfirmModal(
+    "Batalkan Limit GTC Order?",
+    "Order menunggu di buku bursa akan dibatalkan dan margin yang tertahan dikembalikan ke Cash Free."
+  );
+  if (!confirmed) return;
+  try {
+    const res = await apiFetch(`/api/orders/${encodeURIComponent(clientOrderId)}`, { method: "DELETE" });
+    if (res.summary) renderSummary(res.summary);
+    await refreshLiveViews(false);
+    toast(res.already_filled ? "Order ternyata sudah terisi dan dipromosikan ke Posisi!" : "Open Order GTC dibatalkan.", "ok");
+  } catch (err) {
+    toast(`Gagal membatalkan order: ${err.message}`, "err");
+  }
+}
+
+async function createPriceAlert() {
+  const sym = $("chartSymbol")?.value || state.selectedSymbol || "BTC/USDT";
+  const condition = $("alertConditionSelect")?.value || "ABOVE";
+  const target = Number($("alertTargetPrice")?.value || 0);
+  const note = ($("alertNoteInput")?.value || "").trim();
+  if (!Number.isFinite(target) || target <= 0) {
+    toast("Masukkan target harga alert > 0.", "err");
+    return;
+  }
+  try {
+    const res = await apiFetch("/api/alerts", {
+      method: "POST",
+      body: JSON.stringify({ symbol: sym, condition, target_price: target, note }),
+    });
+    if ($("alertTargetPrice")) $("alertTargetPrice").value = "";
+    if ($("alertNoteInput")) $("alertNoteInput").value = "";
+    if (state.summary) {
+      state.summary.price_alerts = res.alerts || [];
+      renderPriceAlerts(state.summary.price_alerts);
+      syncPositionPriceLines();
+    }
+    toast(`Price alert ${sym} (${condition} ${target}) terpasang.`, "ok");
+  } catch (err) {
+    toast(`Gagal memasang alert: ${err.message}`, "err");
+  }
+}
+
+async function deletePriceAlert(alertId) {
+  try {
+    const res = await apiFetch(`/api/alerts/${encodeURIComponent(alertId)}`, { method: "DELETE" });
+    if (state.summary) {
+      state.summary.price_alerts = res.alerts || [];
+      renderPriceAlerts(state.summary.price_alerts);
+      syncPositionPriceLines();
+    }
+    toast("Price alert dihapus.", "info");
+  } catch (err) {
+    toast(`Gagal menghapus alert: ${err.message}`, "err");
+  }
+}
+
+function renderAiProbeReport(report) {
+  const box = $("aiProbeReportBox");
+  if (!box) return;
+  const rows = report?.results || [];
+  if (!rows.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = rows
+    .map((r) => {
+      const badge = r.ok
+        ? `<span class="stamp stamp-pos">OK · ${r.latency_ms}ms</span>`
+        : `<span class="stamp stamp-neg">GAGAL</span>`;
+      const suggestBtn =
+        !r.ok && r.suggested_model
+          ? `<button type="button" class="btn btn-secondary btn-xs btn-apply-ai-model" data-ai-prov="${escapeHtml(r.provider)}" data-ai-model="${escapeHtml(r.suggested_model)}">Pakai ${escapeHtml(r.suggested_model)}</button>`
+          : "";
+      const errTxt = !r.ok && r.error ? `<span class="text-neg" style="max-width:440px;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(r.error)}</span>` : "";
+      return `
+        <div class="ai-probe-row">
+          <div>${badge} <strong>${escapeHtml(String(r.provider || "").toUpperCase())}</strong> <span class="text-muted">(${escapeHtml(r.model || "")})</span></div>
+          <div class="head-inline">${errTxt}${suggestBtn}</div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function pushSentinelTape(tag, message, tone = "muted") {
@@ -3247,8 +3616,16 @@ function connectWebSocket() {
         msg.type === "cycle_complete" ||
         msg.type === "position_closed" ||
         msg.type === "position_opened" ||
+        msg.type === "position_updated" ||
+        msg.type === "open_order_placed" ||
+        msg.type === "open_order_filled" ||
+        msg.type === "open_order_canceled" ||
         msg.type === "ai_analysis"
       ) {
+        if (msg.data?.summary) renderSummary(msg.data.summary);
+        if (msg.type === "open_order_filled") {
+          toast(`Limit GTC terisi: ${msg.data?.symbol || ""} @ ${msg.data?.entry_price || ""}`, "ok");
+        }
         state.isScanningCycle = false;
         if (msg.type === "cycle_complete") {
           const evs = msg.data?.events || [];
@@ -3331,8 +3708,19 @@ function connectWebSocket() {
           }
           if (window.AegisAudio) window.AegisAudio.play(pnl >= 0 ? "approve" : "alert");
           pushSentinelTape("EXIT", `${closedSym} closed ${pnl >= 0 ? "+" : ""}${fmtUsd(pnl)}`, pnl >= 0 ? "pos" : "neg");
+        } else if (msg.type === "position_updated") {
+          syncPositionPriceLines();
+          await refreshLiveViews(false);
+          return;
         }
         updateSentinelClock();
+        await refreshLiveViews(false);
+      } else if (msg.type === "price_alert_triggered" && msg.data) {
+        const al = msg.data;
+        toast(`PRICE ALERT: ${al.symbol} menyentuh ${al.triggered_price} (${al.condition} ${al.target_price})`, "info");
+        if (window.AegisAudio) window.AegisAudio.play("alert");
+        await refreshLiveViews(false);
+      } else if (msg.type === "price_alert_created") {
         await refreshLiveViews(false);
       } else if (msg.type === "user_execution" && msg.data?.event_type === "ORDER_UPDATE" && msg.data?.status === "FILLED") {
         if (state.sentinel) {
@@ -3419,11 +3807,70 @@ function bindEvents() {
   });
 
   $("positionsBody")?.addEventListener("click", (e) => {
+    const beBtn = e.target.closest(".btn-be-pos");
+    if (beBtn?.dataset.beSym) {
+      lockBreakEvenPosition(beBtn.dataset.beSym);
+      return;
+    }
+    const editBtn = e.target.closest(".btn-edit-pos");
+    if (editBtn?.dataset.editSym) {
+      openEditPositionModal(editBtn.dataset.editSym);
+      return;
+    }
     const btn = e.target.closest(".btn-close-pos");
     if (!btn) return;
     const sym = btn.dataset.closeSym;
     const ratio = Number(btn.dataset.closeRatio || 1.0);
     if (sym) closePosition(sym, ratio);
+  });
+
+  $("openOrdersBody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".btn-cancel-open-order");
+    if (btn?.dataset.cancelOid) {
+      cancelOpenOrder(btn.dataset.cancelOid);
+    }
+  });
+
+  $("btnAddPriceAlert")?.addEventListener("click", createPriceAlert);
+  $("priceAlertsList")?.addEventListener("click", (e) => {
+    const del = e.target.closest(".alert-chip-del");
+    if (del?.dataset.delAlert) {
+      deletePriceAlert(del.dataset.delAlert);
+    }
+  });
+
+  $("editPosCancel")?.addEventListener("click", closeEditPositionModal);
+  $("editPosModal")?.addEventListener("click", (e) => {
+    if (e.target === $("editPosModal")) closeEditPositionModal();
+  });
+  $("btnFillBreakEven")?.addEventListener("click", () => {
+    if (!_editingPositionSym) return;
+    const pos = (state.summary?.positions || []).find((p) => p.symbol === _editingPositionSym);
+    if (!pos) return;
+    const entry = Number(pos.entry_price || 0);
+    const feeBuf = 0.0022;
+    const bePx = String(pos.side || "LONG").toUpperCase() === "SHORT" ? entry * (1 - feeBuf) : entry * (1 + feeBuf);
+    if ($("editPosSlInput")) $("editPosSlInput").value = Number(bePx.toFixed(6));
+  });
+  $("editPosSave")?.addEventListener("click", async () => {
+    if (!_editingPositionSym) return;
+    const sl = Number($("editPosSlInput")?.value || 0);
+    const tp = Number($("editPosTpInput")?.value || 0);
+    if (sl <= 0 || tp <= 0) {
+      toast("SL dan TP harus lebih dari 0.", "err");
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/positions/${encodeURIComponent(_editingPositionSym)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ stop_loss: sl, take_profit: tp }),
+      });
+      closeEditPositionModal();
+      if (res.summary) renderSummary(res.summary);
+      toast(`SL/TP ${res.symbol} berhasil diperbarui & disinkronkan.`, "ok");
+    } catch (err) {
+      toast(`Gagal menyimpan SL/TP: ${err.message}`, "err");
+    }
   });
 
   $("obTickGroup")?.addEventListener("change", (e) => {
@@ -3455,7 +3902,7 @@ function bindEvents() {
   });
 
   $("manualOrderMode")?.addEventListener("change", (e) => {
-    const isLim = e.target.value === "LIMIT";
+    const isLim = e.target.value === "LIMIT" || e.target.value === "LIMIT_GTC";
     const inp = $("manualLimitPrice");
     if (inp) {
       inp.classList.toggle("hidden", !isLim);
@@ -3465,7 +3912,7 @@ function bindEvents() {
     }
   });
 
-  ["chkChartEma", "chkChartBb", "chkChartPosLines"].forEach((id) => {
+  ["chkChartEma", "chkChartBb", "chkChartVwap", "chkChartRsi", "chkChartPosLines"].forEach((id) => {
     $(id)?.addEventListener("change", applyChartOverlayVisibility);
   });
 
@@ -4066,6 +4513,43 @@ function bindEvents() {
     }
   });
 
+  $("btnProbeAiProviders")?.addEventListener("click", async () => {
+    const btn = $("btnProbeAiProviders");
+    try {
+      await withButtonLoading(btn, `<span>Menguji AI...</span>`, async () => {
+        const rep = await apiFetch("/api/ai/probe", { method: "POST" });
+        renderAiProbeReport(rep);
+        if (rep.providers_status) {
+          renderAiChainStamps(rep.providers_status, state.settings);
+          if ($("setAiProviderOrder") && rep.runtime_order) {
+            $("setAiProviderOrder").value = rep.runtime_order.join(",");
+          }
+        }
+        toast(`Probe selesai · Urutan sehat: ${(rep.runtime_order || []).join(" -> ")}`, "ok");
+      });
+    } catch (err) {
+      toast(`Probe AI gagal: ${err.message}`, "err");
+    }
+  });
+
+  $("aiProbeReportBox")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".btn-apply-ai-model");
+    if (!btn) return;
+    const prov = btn.dataset.aiProv;
+    const mdl = btn.dataset.aiModel;
+    if (!prov || !mdl) return;
+    const body = prov === "groq" ? { groq_model: mdl } : prov === "openrouter" ? { openrouter_model: mdl } : null;
+    if (!body) return;
+    if (prov === "groq" && $("setGroqModel")) $("setGroqModel").value = mdl;
+    if (prov === "openrouter" && $("setOpenRouterModel")) $("setOpenRouterModel").value = mdl;
+    try {
+      await apiFetch("/api/settings", { method: "PUT", body: JSON.stringify(body) });
+      toast(`Model ${prov.toUpperCase()} diperbarui ke ${mdl}. Jalankan probe lagi untuk konfirmasi!`, "ok");
+    } catch (err) {
+      toast(`Gagal menyimpan model rekomendasi: ${err.message}`, "err");
+    }
+  });
+
   $("btnPreset2Way")?.addEventListener("click", () => {
     if ($("setExecMode")) $("setExecMode").value = "EXCHANGE_TESTNET";
     if ($("setMarketType")) $("setMarketType").value = "futures";
@@ -4192,12 +4676,13 @@ function bindEvents() {
     const side = $("manualSideSelect")?.value || "LONG";
     const orderMode = $("manualOrderMode")?.value || "AUTO";
     const rawLimit = $("manualLimitPrice")?.value;
-    const limitPrice = orderMode === "LIMIT" && rawLimit ? Number(rawLimit) : null;
+    const isLimMode = orderMode === "LIMIT" || orderMode === "LIMIT_GTC";
+    const limitPrice = isLimMode && rawLimit ? Number(rawLimit) : null;
     const sizeMult = Number($("manualSizeSelect")?.value || 1.0);
     const out = $("manualTicketPreview");
     const btn = dryRun ? $("btnManualPreview") : $("btnManualOpen");
 
-    if (orderMode === "LIMIT" && (!limitPrice || !Number.isFinite(limitPrice) || limitPrice <= 0)) {
+    if (isLimMode && (!limitPrice || !Number.isFinite(limitPrice) || limitPrice <= 0)) {
       toast("Masukkan Harga Limit > 0 (atau klik salah satu harga Order Book).", "err");
       return;
     }
@@ -4229,12 +4714,22 @@ function bindEvents() {
         const modeTxt = res.order_mode && res.order_mode !== "AUTO" ? ` · ${escapeHtml(res.order_mode)}` : "";
         const summaryHtml = `${escapeHtml(res.symbol)} <strong>${escapeHtml(res.side)}</strong> (${escapeHtml(res.broker_mode)}${modeTxt}) · Qty <strong>${Number(res.qty).toFixed(4)}</strong> @ ${fmtPrice(res.entry_price, cur)} · SL <span class="text-neg">${fmtPrice(res.stop_loss, cur)}</span> · TP1 ${fmtPrice(res.tp1_price, cur)} · TP2 <span class="text-pos">${fmtPrice(res.take_profit, cur)}</span>${liqTxt} · Margin ${fmtUsd(res.margin_required_usd)} · Max Risk ${fmtUsd(res.risk_amount_usd)}`;
         if (out) {
-          out.innerHTML = (dryRun ? `<span class="stamp stamp-tech">PREVIEW</span> ` : `<span class="stamp stamp-pos">OPENED</span> `) + summaryHtml;
+          const badgeHtml = dryRun
+            ? `<span class="stamp stamp-tech">PREVIEW</span> `
+            : res.resting && res.order_status === "OPEN"
+            ? `<span class="stamp stamp-tech">LIMIT GTC OPEN</span> `
+            : `<span class="stamp stamp-pos">OPENED</span> `;
+          out.innerHTML = badgeHtml + summaryHtml;
         }
         if (!dryRun) {
           if (res.summary) renderSummary(res.summary);
           await refreshLiveViews(false);
-          toast(`Posisi manual ${res.side} ${res.symbol} berhasil dibuka.`, "ok");
+          toast(
+            res.resting && res.order_status === "OPEN"
+              ? `Order Limit GTC ${res.side} ${res.symbol} @ ${res.entry_price} menunggu fill.`
+              : `Posisi manual ${res.side} ${res.symbol} berhasil dibuka.`,
+            "ok"
+          );
         }
       });
     } catch (err) {

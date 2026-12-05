@@ -205,6 +205,40 @@ class Database:
                     pipeline_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS open_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_order_id TEXT UNIQUE NOT NULL,
+                    exchange_order_id TEXT DEFAULT '',
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL DEFAULT 'LONG',
+                    qty REAL NOT NULL,
+                    limit_price REAL NOT NULL,
+                    stop_loss REAL NOT NULL DEFAULT 0.0,
+                    take_profit REAL NOT NULL DEFAULT 0.0,
+                    tp1_price REAL NOT NULL DEFAULT 0.0,
+                    atr_at_entry REAL NOT NULL DEFAULT 0.0,
+                    leverage INTEGER NOT NULL DEFAULT 1,
+                    margin_reserved REAL NOT NULL DEFAULT 0.0,
+                    strategy_id TEXT NOT NULL DEFAULT 'TREND_RIDER',
+                    notes TEXT DEFAULT '',
+                    ai_log_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    broker_mode TEXT NOT NULL DEFAULT 'PAPER_LOCAL',
+                    expected_price REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS price_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    condition TEXT NOT NULL,
+                    target_price REAL NOT NULL,
+                    note TEXT DEFAULT '',
+                    triggered INTEGER NOT NULL DEFAULT 0,
+                    triggered_price REAL DEFAULT 0.0,
+                    triggered_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Safe migrations for pre-existing v1/v2/v3 databases
@@ -224,9 +258,17 @@ class Database:
             self._ensure_column(conn, "positions", "margin_used", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "positions", "liquidation_price", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "positions", "strategy_id", "TEXT NOT NULL DEFAULT 'TREND_RIDER'")
+            self._ensure_column(conn, "positions", "order_type", "TEXT NOT NULL DEFAULT 'MARKET'")
+            self._ensure_column(conn, "positions", "maker_filled", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "positions", "expected_price", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "positions", "spread_pct", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "trades", "broker_mode", "TEXT DEFAULT 'PAPER_LOCAL'")
             self._ensure_column(conn, "trades", "exchange_order_id", "TEXT DEFAULT ''")
             self._ensure_column(conn, "trades", "strategy_id", "TEXT NOT NULL DEFAULT 'TREND_RIDER'")
+            self._ensure_column(conn, "trades", "order_type", "TEXT NOT NULL DEFAULT 'MARKET'")
+            self._ensure_column(conn, "trades", "maker_filled", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "trades", "expected_price", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "trades", "spread_pct", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "prediction_outcomes", "archived", "INTEGER NOT NULL DEFAULT 0")
 
             row = conn.execute("SELECT id FROM account_state WHERE id = 1").fetchone()
@@ -456,6 +498,10 @@ class Database:
         margin_used: float = 0.0,
         liquidation_price: float = 0.0,
         strategy_id: str = "TREND_RIDER",
+        order_type: str = "MARKET",
+        maker_filled: bool = False,
+        expected_price: float = 0.0,
+        spread_pct: float = 0.0,
     ) -> None:
         opened = opened_at or utc_now_iso()
         init_q = float(initial_qty if initial_qty is not None and initial_qty > 0 else qty)
@@ -463,6 +509,7 @@ class Database:
         lev = max(1, int(leverage or 1))
         m_used = float(margin_used if margin_used and margin_used > 0 else (qty * entry_price) / lev)
         clean_strat = str(strategy_id or "TREND_RIDER").strip().upper() or "TREND_RIDER"
+        clean_order_type = str(order_type or "MARKET").strip().upper() or "MARKET"
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -471,8 +518,9 @@ class Database:
                     highest_price, atr_at_entry, opened_at, ai_log_id, notes,
                     broker_mode, exchange_order_id, tp1_price, tp1_hit, initial_qty,
                     sl_order_id, tp_order_id, client_order_id,
-                    side, leverage, margin_used, liquidation_price, strategy_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    side, leverage, margin_used, liquidation_price, strategy_id,
+                    order_type, maker_filled, expected_price, spread_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     qty = excluded.qty,
                     entry_price = excluded.entry_price,
@@ -494,7 +542,11 @@ class Database:
                     leverage = excluded.leverage,
                     margin_used = excluded.margin_used,
                     liquidation_price = excluded.liquidation_price,
-                    strategy_id = excluded.strategy_id
+                    strategy_id = excluded.strategy_id,
+                    order_type = excluded.order_type,
+                    maker_filled = excluded.maker_filled,
+                    expected_price = excluded.expected_price,
+                    spread_pct = excluded.spread_pct
                 """,
                 (
                     symbol,
@@ -520,8 +572,43 @@ class Database:
                     m_used,
                     float(liquidation_price or 0.0),
                     clean_strat,
+                    clean_order_type,
+                    int(bool(maker_filled)),
+                    float(expected_price or 0.0),
+                    float(spread_pct or 0.0),
                 ),
             )
+
+    def update_position_protection(
+        self,
+        symbol: str,
+        stop_loss: float,
+        take_profit: float,
+        sl_order_id: str | None = None,
+        tp_order_id: str | None = None,
+        highest_price: float | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically update SL/TP and protective order IDs on an active position."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM positions WHERE symbol = ?", (symbol,)).fetchone()
+            if row is None:
+                return None
+            new_sl_oid = row["sl_order_id"] if sl_order_id is None else sl_order_id
+            new_tp_oid = row["tp_order_id"] if tp_order_id is None else tp_order_id
+            new_high = row["highest_price"] if highest_price is None else float(highest_price)
+            new_notes = row["notes"] if notes is None else notes
+            conn.execute(
+                """
+                UPDATE positions
+                SET stop_loss = ?, take_profit = ?, sl_order_id = ?, tp_order_id = ?,
+                    highest_price = ?, notes = ?
+                WHERE symbol = ?
+                """,
+                (float(stop_loss), float(take_profit), new_sl_oid, new_tp_oid, float(new_high), new_notes, symbol),
+            )
+            updated = conn.execute("SELECT * FROM positions WHERE symbol = ?", (symbol,)).fetchone()
+            return dict(updated) if updated else None
 
     def delete_position(self, symbol: str) -> None:
         with self._lock, self._connect() as conn:
@@ -547,17 +634,23 @@ class Database:
         broker_mode: str = "PAPER_LOCAL",
         exchange_order_id: str = "",
         strategy_id: str = "TREND_RIDER",
+        order_type: str = "MARKET",
+        maker_filled: bool = False,
+        expected_price: float = 0.0,
+        spread_pct: float = 0.0,
     ) -> int:
         closed = closed_at or utc_now_iso()
         clean_strat = str(strategy_id or "TREND_RIDER").strip().upper() or "TREND_RIDER"
+        clean_order_type = str(order_type or "MARKET").strip().upper() or "MARKET"
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO trades (
                     symbol, side, qty, entry_price, exit_price, fee, slippage_cost,
                     realized_pnl, realized_pnl_pct, reason, opened_at, closed_at,
-                    ai_log_id, broker_mode, exchange_order_id, strategy_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_log_id, broker_mode, exchange_order_id, strategy_id,
+                    order_type, maker_filled, expected_price, spread_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     symbol,
@@ -576,6 +669,10 @@ class Database:
                     broker_mode,
                     exchange_order_id,
                     clean_strat,
+                    clean_order_type,
+                    int(bool(maker_filled)),
+                    float(expected_price or 0.0),
+                    float(spread_pct or 0.0),
                 ),
             )
             return int(cur.lastrowid)
@@ -905,3 +1002,207 @@ class Database:
                 """,
                 [(k, json.dumps(v)) for k, v in values.items()],
             )
+
+    # ---------------- Resting Limit GTC Open Orders (v8.4) ----------------
+
+    def upsert_open_order(
+        self,
+        client_order_id: str,
+        symbol: str,
+        side: str,
+        qty: float,
+        limit_price: float,
+        stop_loss: float = 0.0,
+        take_profit: float = 0.0,
+        tp1_price: float = 0.0,
+        atr_at_entry: float = 0.0,
+        leverage: int = 1,
+        margin_reserved: float = 0.0,
+        strategy_id: str = "TREND_RIDER",
+        notes: str = "",
+        ai_log_id: int | None = None,
+        status: str = "OPEN",
+        broker_mode: str = "PAPER_LOCAL",
+        exchange_order_id: str = "",
+        expected_price: float = 0.0,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        clean_side = "SHORT" if str(side).upper() == "SHORT" else "LONG"
+        clean_strat = str(strategy_id or "TREND_RIDER").strip().upper() or "TREND_RIDER"
+        clean_status = str(status or "OPEN").strip().upper() or "OPEN"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO open_orders (
+                    client_order_id, exchange_order_id, symbol, side, qty, limit_price,
+                    stop_loss, take_profit, tp1_price, atr_at_entry, leverage, margin_reserved,
+                    strategy_id, notes, ai_log_id, status, broker_mode, expected_price,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(client_order_id) DO UPDATE SET
+                    exchange_order_id = CASE WHEN excluded.exchange_order_id != '' THEN excluded.exchange_order_id ELSE open_orders.exchange_order_id END,
+                    limit_price = excluded.limit_price,
+                    qty = excluded.qty,
+                    stop_loss = excluded.stop_loss,
+                    take_profit = excluded.take_profit,
+                    tp1_price = excluded.tp1_price,
+                    margin_reserved = excluded.margin_reserved,
+                    status = excluded.status,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    client_order_id,
+                    exchange_order_id,
+                    symbol,
+                    clean_side,
+                    float(qty),
+                    float(limit_price),
+                    float(stop_loss or 0.0),
+                    float(take_profit or 0.0),
+                    float(tp1_price or 0.0),
+                    float(atr_at_entry or 0.0),
+                    max(1, int(leverage or 1)),
+                    float(margin_reserved or 0.0),
+                    clean_strat,
+                    notes,
+                    ai_log_id,
+                    clean_status,
+                    broker_mode,
+                    float(expected_price or 0.0),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM open_orders WHERE client_order_id = ?", (client_order_id,)
+            ).fetchone()
+            return dict(row)
+
+    def get_open_orders(
+        self,
+        status: str | None = "OPEN",
+        symbol: str | None = None,
+        broker_mode: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.upper())
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if broker_mode:
+            clauses.append("broker_mode = ?")
+            params.append(broker_mode)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM open_orders {where} ORDER BY id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_open_order_by_client_id(self, client_order_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM open_orders WHERE client_order_id = ?", (client_order_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_open_order_by_exchange_id(self, exchange_order_id: str) -> dict[str, Any] | None:
+        if not exchange_order_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM open_orders WHERE exchange_order_id = ?", (exchange_order_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_open_order_status(
+        self, client_order_id: str, status: str, exchange_order_id: str | None = None
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        clean_status = str(status or "OPEN").strip().upper()
+        with self._lock, self._connect() as conn:
+            if exchange_order_id:
+                conn.execute(
+                    "UPDATE open_orders SET status = ?, exchange_order_id = ?, updated_at = ? WHERE client_order_id = ?",
+                    (clean_status, exchange_order_id, now, client_order_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE open_orders SET status = ?, updated_at = ? WHERE client_order_id = ?",
+                    (clean_status, now, client_order_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM open_orders WHERE client_order_id = ?", (client_order_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_open_order(self, client_order_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM open_orders WHERE client_order_id = ?", (client_order_id,))
+
+    # ---------------- Real-Time Price Alerts (v8.4) ----------------
+
+    def create_price_alert(
+        self, symbol: str, condition: str, target_price: float, note: str = ""
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        clean_cond = "BELOW" if str(condition).upper() == "BELOW" else "ABOVE"
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO price_alerts (symbol, condition, target_price, note, triggered, created_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                """,
+                (symbol.upper(), clean_cond, float(target_price), note.strip(), now),
+            )
+            row = conn.execute(
+                "SELECT * FROM price_alerts WHERE id = ?", (int(cur.lastrowid),)
+            ).fetchone()
+            return dict(row)
+
+    def get_price_alerts(
+        self, active_only: bool = False, symbol: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("triggered = 0")
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM price_alerts {where} ORDER BY triggered ASC, id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_price_alert_triggered(
+        self, alert_id: int, triggered_price: float
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE price_alerts
+                SET triggered = 1, triggered_price = ?, triggered_at = ?
+                WHERE id = ? AND triggered = 0
+                """,
+                (float(triggered_price), now, int(alert_id)),
+            )
+            row = conn.execute("SELECT * FROM price_alerts WHERE id = ?", (int(alert_id),)).fetchone()
+        return dict(row) if row else None
+
+    def delete_price_alert(self, alert_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM price_alerts WHERE id = ?", (int(alert_id),))
+            return int(cur.rowcount or 0) > 0

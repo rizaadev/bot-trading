@@ -93,8 +93,21 @@ class ManualEntryRequest(BaseModel):
     size_multiplier: float = Field(default=1.0, gt=0.05, le=1.0)
     dry_run: bool = Field(default=False)
     note: str = Field(default="", max_length=200)
-    order_mode: Literal["AUTO", "MARKET", "LIMIT"] = Field(default="AUTO")
+    order_mode: Literal["AUTO", "MARKET", "LIMIT", "LIMIT_GTC"] = Field(default="AUTO")
     limit_price: float | None = Field(default=None, gt=0.0)
+
+
+class ModifyPositionRequest(BaseModel):
+    stop_loss: float | None = Field(default=None, gt=0.0)
+    take_profit: float | None = Field(default=None, gt=0.0)
+    move_to_breakeven: bool = Field(default=False)
+
+
+class PriceAlertRequest(BaseModel):
+    symbol: str = Field(default="BTC/USDT")
+    condition: Literal["ABOVE", "BELOW"] = Field(default="ABOVE")
+    target_price: float = Field(gt=0.0)
+    note: str = Field(default="", max_length=160)
 
 
 class ManualCloseRequest(BaseModel):

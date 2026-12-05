@@ -193,8 +193,88 @@ def _group_trades(trades: list[dict[str, Any]], key_fn: Any) -> list[dict[str, A
     return rows
 
 
+def _compute_execution_quality(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize realized Maker Fill Rate %, estimated slippage (bps), and fees across executions."""
+    total = len(trades)
+    if total == 0:
+        return {
+            "total_trades": 0,
+            "maker_count": 0,
+            "maker_fill_rate_pct": 0.0,
+            "avg_slippage_bps": 0.0,
+            "total_fees_usd": 0.0,
+            "total_slippage_usd": 0.0,
+            "avg_spread_pct": 0.0,
+            "by_broker_mode": [],
+            "by_order_type": [],
+        }
+
+    def _summarize_bucket(items: list[dict[str, Any]], label_key: str, label_val: str) -> dict[str, Any]:
+        n = len(items)
+        makers = sum(1 for t in items if bool(t.get("maker_filled")))
+        fees = sum(float(t.get("fee") or 0.0) for t in items)
+        slips_usd = sum(float(t.get("slippage_cost") or 0.0) for t in items)
+        pnl = sum(float(t.get("realized_pnl") or 0.0) for t in items)
+        bps_vals: list[float] = []
+        spreads: list[float] = []
+        for t in items:
+            qty = float(t.get("qty") or 0.0)
+            entry_px = float(t.get("entry_price") or 0.0)
+            exit_px = float(t.get("exit_price") or 0.0)
+            exp_px = float(t.get("expected_price") or 0.0)
+            side = str(t.get("side") or "LONG").upper()
+            exit_notional = qty * exit_px
+            exit_bps = (float(t.get("slippage_cost") or 0.0) / exit_notional * 10_000.0) if exit_notional > 0 else 0.0
+            entry_bps = 0.0
+            if exp_px > 0 and entry_px > 0:
+                diff = (exp_px - entry_px) if side == "SHORT" else (entry_px - exp_px)
+                entry_bps = (diff / exp_px) * 10_000.0
+            bps_vals.append(entry_bps + exit_bps)
+            sp = float(t.get("spread_pct") or 0.0)
+            if sp > 0:
+                spreads.append(sp * 100.0)
+        avg_bps = sum(bps_vals) / n if n > 0 else 0.0
+        avg_sp = sum(spreads) / len(spreads) if spreads else 0.0
+        return {
+            label_key: label_val,
+            "trades": n,
+            "maker_count": makers,
+            "maker_fill_rate_pct": round(makers / n * 100.0, 2) if n > 0 else 0.0,
+            "avg_slippage_bps": round(avg_bps, 2),
+            "total_fees_usd": round(fees, 4),
+            "total_slippage_usd": round(slips_usd, 4),
+            "avg_spread_pct": round(avg_sp, 4),
+            "total_pnl": round(pnl, 2),
+        }
+
+    overall = _summarize_bucket(trades, "bucket", "ALL")
+
+    by_mode_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_type_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for t in trades:
+        by_mode_map[str(t.get("broker_mode") or "PAPER_LOCAL").upper()].append(t)
+        by_type_map[str(t.get("order_type") or "MARKET").upper()].append(t)
+
+    by_broker_mode = [_summarize_bucket(items, "broker_mode", k) for k, items in by_mode_map.items()]
+    by_order_type = [_summarize_bucket(items, "order_type", k) for k, items in by_type_map.items()]
+    by_broker_mode.sort(key=lambda x: x["trades"], reverse=True)
+    by_order_type.sort(key=lambda x: x["trades"], reverse=True)
+
+    return {
+        "total_trades": overall["trades"],
+        "maker_count": overall["maker_count"],
+        "maker_fill_rate_pct": overall["maker_fill_rate_pct"],
+        "avg_slippage_bps": overall["avg_slippage_bps"],
+        "total_fees_usd": overall["total_fees_usd"],
+        "total_slippage_usd": overall["total_slippage_usd"],
+        "avg_spread_pct": overall["avg_spread_pct"],
+        "by_broker_mode": by_broker_mode,
+        "by_order_type": by_order_type,
+    }
+
+
 def compute_trade_analytics(db: Database) -> dict[str, Any]:
-    """Compute PnL attribution by market regime, exit reason, symbol, and live Monte Carlo."""
+    """Compute PnL attribution by market regime, exit reason, symbol, execution quality, and Monte Carlo."""
     trades = db.get_trades(limit=500)
     ai_logs = db.get_ai_logs(limit=500)
     log_map = {int(log["id"]): log for log in ai_logs if "id" in log}
@@ -215,6 +295,7 @@ def compute_trade_analytics(db: Database) -> dict[str, Any]:
     live_mc = run_monte_carlo_simulation(
         trades, initial_capital=float(state.get("initial_capital", 10000.0))
     )
+    exec_quality = _compute_execution_quality(trades)
 
     return {
         "total_trades": len(trades),
@@ -223,6 +304,7 @@ def compute_trade_analytics(db: Database) -> dict[str, Any]:
         "by_reason": by_reason,
         "by_symbol": by_symbol,
         "live_monte_carlo": live_mc,
+        "execution_quality": exec_quality,
     }
 
 
@@ -234,6 +316,10 @@ def export_trades_csv(trades: list[dict[str, Any]]) -> str:
         "side",
         "strategy_id",
         "broker_mode",
+        "order_type",
+        "maker_filled",
+        "expected_price",
+        "spread_pct",
         "exchange_order_id",
         "qty",
         "entry_price",
